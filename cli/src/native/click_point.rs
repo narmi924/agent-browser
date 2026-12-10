@@ -4,10 +4,9 @@
 //! at an origin boundary and cannot follow a frame drawn with a transform. The
 //! browser reports an element's content quads in the viewport of the session
 //! that owns its frame, which stays correct through both, so the pressed point
-//! comes from there, moved by the offset page script chose from the center
-//! when the center is covered or a human landing point was asked for.
+//! comes from there.
 //!
-//! The pressed point is the point that gets checked: the browser
+//! That point is then the only point that gets checked and pressed: the browser
 //! names the node and frame that would receive it, and the click proceeds only
 //! when that receiver is the ref itself, an element that activates it, or the
 //! frame the ref embeds. A receiver elsewhere, including an unrelated frame
@@ -31,31 +30,69 @@ struct Receiver {
     frame_id: String,
 }
 
+/// How a receiver is judged to deliver the press to the element.
+#[derive(Clone, Copy)]
+pub(crate) enum Relation {
+    /// The element, anything inside it, or a label that activates it.
+    Element,
+    /// Form controls: the control, a non-interactive descendant of it, or an
+    /// associated label with no interactive element in between.
+    FormControl,
+}
+
+impl Relation {
+    /// The relation as a `function(receiver) { .. }` source for
+    /// `Runtime.callFunctionOn`. Both relations first normalize a genuine
+    /// pseudo-element to the element that generates it, and both report what
+    /// accepted the press: `'self'` for the element's own subtree, `'label'`
+    /// for a label that activates it, and `''` for anything else.
+    fn source(self) -> String {
+        let body = match self {
+            Self::Element => ELEMENT_RELATION_BODY_JS,
+            Self::FormControl => FORM_CONTROL_RELATION_BODY_JS,
+        };
+        format!("function(other) {{{PSEUDO_ELEMENT_RECEIVER_JS}{body}}}")
+    }
+}
+
+/// What accepted a press as reaching the element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcceptedBy {
+    /// The element itself or something inside it.
+    Element,
+    /// A label that activates the element.
+    Label,
+}
+
+/// Reads the relation script's verdict.
+fn accepted_by(value: Option<&Value>) -> Option<AcceptedBy> {
+    match value.and_then(Value::as_str) {
+        Some("self") => Some(AcceptedBy::Element),
+        Some("label") => Some(AcceptedBy::Label),
+        _ => None,
+    }
+}
+
 /// Place a ref's press point in the viewport of `dispatch_session` and confirm
 /// the browser would deliver it to the ref. `measured` is the page-script point
 /// inside the ref's own frame, used only when the browser reports no box for an
-/// element in the session's root frame. `nudge` moves the press from the
-/// element's center to the point page script chose (a visible part of a covered
-/// element, or a human landing offset); that point is pressed only when the
-/// browser confirms it reaches the ref, and the center is checked otherwise.
+/// element in the session's root frame.
 pub async fn place_in_dispatch_viewport(
     client: &CdpClient,
     dispatch_session: &str,
     frame_id: Option<&str>,
     backend_node_id: i64,
     measured: &mut ClickPoint,
-    nudge: (f64, f64),
     target: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     place_in_dispatch_viewport_with_relation(
         client,
         dispatch_session,
         frame_id,
         backend_node_id,
         measured,
-        nudge,
         target,
-        RELATION_JS,
+        Relation::Element,
     )
     .await
 }
@@ -71,37 +108,125 @@ pub async fn place_form_control_in_dispatch_viewport(
     backend_node_id: i64,
     measured: &mut ClickPoint,
     target: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     place_in_dispatch_viewport_with_relation(
         client,
         dispatch_session,
         frame_id,
         backend_node_id,
         measured,
-        (0.0, 0.0),
         target,
-        FORM_CONTROL_RELATION_JS,
+        Relation::FormControl,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Same placement as [`place_form_control_in_dispatch_viewport`], for a press
+/// that must land on `relation`'s element.
+pub(crate) async fn place_with_relation(
+    client: &CdpClient,
+    dispatch_session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    measured: &mut ClickPoint,
+    target: &str,
+    relation: Relation,
+) -> Result<bool, String> {
+    match relation {
+        Relation::Element => {
+            place_in_dispatch_viewport(
+                client,
+                dispatch_session,
+                frame_id,
+                backend_node_id,
+                measured,
+                target,
+            )
+            .await
+        }
+        Relation::FormControl => {
+            place_form_control_in_dispatch_viewport(
+                client,
+                dispatch_session,
+                frame_id,
+                backend_node_id,
+                measured,
+                target,
+            )
+            .await
+        }
+    }
+}
+
+/// Place a press on the geometry of a hidden control's associated label. The
+/// label supplies only the point: the browser must still deliver the press to
+/// `backend_node_id` through the label association, checked with the strict
+/// form relation, or the press is refused.
+pub async fn place_label_in_dispatch_viewport(
+    client: &CdpClient,
+    dispatch_session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    label_backend_node_id: i64,
+    target: &str,
+) -> Result<ClickPoint, String> {
+    let tree = frame_tree(client, dispatch_session).await?;
+    let root_frame = root_frame_id(&tree)
+        .ok_or_else(|| "Cannot read the page frame tree: it names no root frame".to_string())?
+        .to_string();
+    let ref_frame = frame_id.unwrap_or(&root_frame);
+    let mut points = label_quad_centers(client, dispatch_session, label_backend_node_id).await?;
+    if points.is_empty() {
+        return Err(format!(
+            "Element '{}' cannot be clicked safely: its associated label has no box the browser could press.",
+            target
+        ));
+    }
+    let (origin_x, origin_y) = viewport_origin(client, dispatch_session).await?;
+    let mut refusal = None;
+    for point in points.drain(..) {
+        let receiver =
+            hit_test(client, dispatch_session, point, origin_x, origin_y, target).await?;
+        match confirm_receiver(
+            client,
+            dispatch_session,
+            &tree,
+            ref_frame,
+            &receiver,
+            point,
+            backend_node_id,
+            target,
+            Relation::FormControl,
+        )
+        .await
+        {
+            Ok(_) => return Ok(point),
+            Err(error) => refusal = Some(error),
+        }
+    }
+    Err(refusal.unwrap_or_else(|| {
+        format!(
+            "Element '{}' cannot be clicked safely: no point on its associated label would reach it.",
+            target
+        )
+    }))
+}
+
 async fn place_in_dispatch_viewport_with_relation(
     client: &CdpClient,
     dispatch_session: &str,
     frame_id: Option<&str>,
     backend_node_id: i64,
     measured: &mut ClickPoint,
-    nudge: (f64, f64),
     target: &str,
-    relation_js: &str,
-) -> Result<(), String> {
+    relation: Relation,
+) -> Result<bool, String> {
     let tree = frame_tree(client, dispatch_session).await?;
     let root_frame = root_frame_id(&tree)
         .ok_or_else(|| "Cannot read the page frame tree: it names no root frame".to_string())?
         .to_string();
     let ref_frame = frame_id.unwrap_or(&root_frame);
-    let (center, anchor) = dispatch_point(
+    let point = dispatch_point(
         client,
         dispatch_session,
         backend_node_id,
@@ -111,107 +236,79 @@ async fn place_in_dispatch_viewport_with_relation(
     )
     .await?;
     let (origin_x, origin_y) = viewport_origin(client, dispatch_session).await?;
-    let placement = Placement {
+    let receiver = hit_test(client, dispatch_session, point, origin_x, origin_y, target).await?;
+    let through_label = confirm_receiver(
         client,
-        session: dispatch_session,
-        tree: &tree,
+        dispatch_session,
+        &tree,
         ref_frame,
+        &receiver,
+        point,
         backend_node_id,
-        origin: (origin_x, origin_y),
         target,
-        relation_js,
-    };
-    if nudge.0.abs() >= 0.5 || nudge.1.abs() >= 0.5 {
-        let nudged = whole_pixels(ClickPoint {
-            x: anchor.x + nudge.0,
-            y: anchor.y + nudge.1,
-        });
-        if placement.confirm(nudged).await.is_ok() {
-            *measured = nudged;
-            return Ok(());
-        }
-    }
-    placement.confirm(center).await?;
-    *measured = center;
-    Ok(())
+        relation,
+    )
+    .await?;
+    *measured = point;
+    Ok(through_label)
 }
 
-/// What a press point is checked against: the ref, its frame, and the
-/// dispatch viewport the point is in.
-struct Placement<'a> {
-    client: &'a CdpClient,
-    session: &'a str,
-    tree: &'a Value,
-    ref_frame: &'a str,
+/// Whether the browser would deliver a press at `point` to `backend_node_id`,
+/// either directly or through an element `relation` accepts (a label that
+/// activates it, a frame it embeds). The bool says the press landed on an
+/// associated label, which activates the element by itself.
+#[allow(clippy::too_many_arguments)]
+async fn confirm_receiver(
+    client: &CdpClient,
+    session: &str,
+    tree: &Value,
+    ref_frame: &str,
+    receiver: &Receiver,
+    point: ClickPoint,
     backend_node_id: i64,
-    origin: (f64, f64),
-    target: &'a str,
-    relation_js: &'a str,
-}
-
-impl Placement<'_> {
-    /// Accept `point` when the browser would deliver a press there to the ref,
-    /// an element that activates it, or the frame the ref embeds.
-    async fn confirm(&self, point: ClickPoint) -> Result<(), String> {
-        let receiver = hit_test(
-            self.client,
-            self.session,
-            point,
-            self.origin.0,
-            self.origin.1,
-            self.target,
-        )
-        .await?;
-        if receiver.backend_node_id == self.backend_node_id {
-            return Ok(());
-        }
-        if receiver.frame_id == self.ref_frame {
-            if node_activates_ref(
-                self.client,
-                self.session,
-                self.ref_frame,
-                &receiver,
-                self.backend_node_id,
-                self.relation_js,
-            )
-            .await?
-            {
-                return Ok(());
-            }
-            let covering = describe_node(self.client, self.session, receiver.backend_node_id).await;
-            return Err(intercepted_error(self.target, &covering));
-        }
-        if !frame_subtree_contains(self.tree, self.ref_frame, &receiver.frame_id) {
-            let covering = describe_node(self.client, self.session, receiver.backend_node_id).await;
-            return Err(format!(
-                "Element '{}' is covered by <{}> and cannot be clicked safely: a click at ({}, {}) would land outside its frame, so the input could reach a different element. Open the frame's own URL to interact with it.",
-                self.target, covering, point.x, point.y
-            ));
-        }
-        if frame_owner_is(
-            self.client,
-            self.session,
-            &receiver.frame_id,
-            self.backend_node_id,
-        )
-        .await
-        {
-            return Ok(());
-        }
-        Err(format!(
-            "Element '{}' cannot be clicked safely: a click at ({}, {}) would land in a frame inside it that the element does not embed, so the input could reach a different element. Open that frame's own URL to interact with it.",
-            self.target, point.x, point.y
-        ))
+    target: &str,
+    relation: Relation,
+) -> Result<bool, String> {
+    if receiver.backend_node_id == backend_node_id {
+        return Ok(false);
     }
+    if receiver.frame_id == ref_frame {
+        if let Some(accepted) = node_activates_ref(
+            client,
+            session,
+            ref_frame,
+            receiver,
+            backend_node_id,
+            relation,
+        )
+        .await?
+        {
+            return Ok(matches!(accepted, AcceptedBy::Label));
+        }
+        let covering = describe_node(client, session, receiver.backend_node_id).await;
+        return Err(intercepted_error(target, &covering));
+    }
+    if !frame_subtree_contains(tree, ref_frame, &receiver.frame_id) {
+        let covering = describe_node(client, session, receiver.backend_node_id).await;
+        return Err(format!(
+            "Element '{}' is covered by <{}> and cannot be clicked safely: a click at ({}, {}) would land outside its frame, so the input could reach a different element. Open the frame's own URL to interact with it.",
+            target, covering, point.x, point.y
+        ));
+    }
+    if frame_owner_is(client, session, &receiver.frame_id, backend_node_id).await {
+        return Ok(false);
+    }
+    Err(format!(
+        "Element '{}' cannot be clicked safely: a click at ({}, {}) would land in a frame inside it that the element does not embed, so the input could reach a different element. Open that frame's own URL to interact with it.",
+        target, point.x, point.y
+    ))
 }
 
 /// The point to press in the dispatch viewport: the center of the element's
 /// largest content quad, so a press reaches the element rather than a box the
 /// page script computed. An element in the session's root frame keeps its
 /// page-script point when the browser reports no box, since that point is
-/// already in the dispatch viewport. The second point is the center of the box
-/// around every quad, which matches the center page script measures and so
-/// anchors a nudge from it.
+/// already in the dispatch viewport.
 async fn dispatch_point(
     client: &CdpClient,
     dispatch_session: &str,
@@ -219,17 +316,12 @@ async fn dispatch_point(
     measured: ClickPoint,
     in_root_frame: bool,
     target: &str,
-) -> Result<(ClickPoint, ClickPoint), String> {
-    if let Some(quads) = content_quads(client, dispatch_session, backend_node_id).await? {
-        if let (Some(center), Some(anchor)) = (
-            largest_quad_center(quads.iter().copied()),
-            bounds_center(&quads),
-        ) {
-            return Ok((whole_pixels(center), anchor));
-        }
+) -> Result<ClickPoint, String> {
+    if let Some(center) = content_quad_center(client, dispatch_session, backend_node_id).await? {
+        return Ok(whole_pixels(center));
     }
     if in_root_frame {
-        return Ok((whole_pixels(measured), measured));
+        return Ok(whole_pixels(measured));
     }
     Err(format!(
         "Element '{}' cannot be clicked safely: the browser reports no box for it, so its position inside the frame is unknown. Open the frame's own URL to interact with it.",
@@ -237,14 +329,14 @@ async fn dispatch_point(
     ))
 }
 
-/// The element's content quads, in CSS pixels of `session`'s root viewport.
-/// A browser reports one quad per line box; the largest is the piece a press
-/// is most likely to reach.
-async fn content_quads(
+/// Center of the largest of the element's content quads, in CSS pixels of
+/// `session`'s root viewport. A browser reports one quad per line box, so the
+/// largest is the piece a press is most likely to reach.
+async fn content_quad_center(
     client: &CdpClient,
     session: &str,
     backend_node_id: i64,
-) -> Result<Option<Vec<[f64; 8]>>, String> {
+) -> Result<Option<ClickPoint>, String> {
     let response = client
         .send_command(
             "DOM.getContentQuads",
@@ -256,32 +348,39 @@ async fn content_quads(
     Ok(response
         .get("quads")
         .and_then(Value::as_array)
-        .map(|quads| quads.iter().filter_map(quad).collect()))
-}
-
-/// Center of the box that bounds every quad.
-fn bounds_center(quads: &[[f64; 8]]) -> Option<ClickPoint> {
-    let mut corners = quads
-        .iter()
-        .flat_map(|quad| (0..4).map(move |corner| (quad[corner * 2], quad[corner * 2 + 1])));
-    let (x, y) = corners.next()?;
-    let (mut left, mut top, mut right, mut bottom) = (x, y, x, y);
-    for (x, y) in corners {
-        left = left.min(x);
-        top = top.min(y);
-        right = right.max(x);
-        bottom = bottom.max(y);
-    }
-    Some(ClickPoint {
-        x: (left + right) / 2.0,
-        y: (top + bottom) / 2.0,
-    })
+        .and_then(|quads| largest_quad_center(quads.iter().filter_map(quad))))
 }
 
 fn largest_quad_center(quads: impl Iterator<Item = [f64; 8]>) -> Option<ClickPoint> {
     quads
         .max_by(|left, right| quad_area(left).total_cmp(&quad_area(right)))
         .map(|quad| quad_center(&quad))
+}
+
+/// Centers of the label's content quads in `session`'s root viewport, largest
+/// first. The label supplies geometry only; whether a press there reaches the
+/// control is decided by the strict form relation.
+async fn label_quad_centers(
+    client: &CdpClient,
+    session: &str,
+    backend_node_id: i64,
+) -> Result<Vec<ClickPoint>, String> {
+    let response = client
+        .send_command(
+            "DOM.getContentQuads",
+            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
+            Some(session),
+        )
+        .await
+        .map_err(|error| format!("Cannot read where the element sits in the page: {}", error))?;
+    Ok(ordered_quad_centers(
+        response
+            .get("quads")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(quad),
+    ))
 }
 
 fn quad(value: &Value) -> Option<[f64; 8]> {
@@ -398,24 +497,24 @@ async fn node_activates_ref(
     ref_frame: &str,
     receiver: &Receiver,
     backend_node_id: i64,
-    relation_js: &str,
-) -> Result<bool, String> {
+    relation: Relation,
+) -> Result<Option<AcceptedBy>, String> {
     let context_id = isolated_context(client, session, ref_frame).await?;
     let Some(ref_object) = resolve_in_context(client, session, backend_node_id, context_id).await
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(receiver_object) =
         resolve_in_context(client, session, receiver.backend_node_id, context_id).await
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let response = client
         .send_command(
             "Runtime.callFunctionOn",
             Some(serde_json::json!({
                 "objectId": ref_object,
-                "functionDeclaration": relation_js,
+                "functionDeclaration": relation.source(),
                 "arguments": [{ "objectId": receiver_object }],
                 "returnByValue": true,
             })),
@@ -428,11 +527,11 @@ async fn node_activates_ref(
                 error
             )
         })?;
-    Ok(response
-        .get("result")
-        .and_then(|result| result.get("value"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false))
+    Ok(accepted_by(
+        response
+            .get("result")
+            .and_then(|result| result.get("value")),
+    ))
 }
 
 async fn isolated_context(
@@ -482,40 +581,72 @@ async fn resolve_in_context(
         .map(String::from)
 }
 
-const RELATION_JS: &str = r#"function(other) {
-    if (!other) return false;
-    if (other === this) return true;
+/// Normalizes a hit-test receiver to a DOM element. A genuine
+/// `CSSPseudoElement` (::before/::after) stands for the element that generates
+/// it; an owner that is not a real `Element`, or any other non-node object,
+/// fails closed so a press is refused rather than accepted on the pseudo-element.
+const PSEUDO_ELEMENT_RECEIVER_JS: &str = r#"
+    const receiverOf = (receiver) => {
+        if (!receiver) return null;
+        if (typeof CSSPseudoElement !== 'undefined' && receiver instanceof CSSPseudoElement) {
+            const element = receiver.element;
+            return typeof Element !== 'undefined' && element instanceof Element ? element : null;
+        }
+        return receiver.nodeType === 1 ? receiver : null;
+    };
+"#;
+
+const ELEMENT_RELATION_BODY_JS: &str = r#"
+    const receiver = receiverOf(other);
+    if (!receiver) return '';
+    if (receiver === this) return 'self';
     // A CSS-generated part such as ::scroll-button hit-tests as the element
     // that generates it.
-    if ((this.tagName || '').startsWith('::') && other === this.parentElement) return true;
+    if ((this.tagName || '').startsWith('::') && receiver === this.parentElement) return 'self';
     const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
-    for (let n = other; n; n = up(n)) { if (n === this) return true; }
-    const receiverLabel = other.closest ? other.closest('label') : null;
-    if (receiverLabel && (receiverLabel.control === this || receiverLabel.contains(this))) return true;
+    for (let n = receiver; n; n = up(n)) { if (n === this) return 'self'; }
+    const receiverLabel = receiver.closest ? receiver.closest('label') : null;
+    if (receiverLabel && (receiverLabel.control === this || receiverLabel.contains(this))) return 'label';
     const refLabel = this.closest ? this.closest('label') : null;
-    return Boolean(refLabel && refLabel.contains(other));
-}"#;
+    return refLabel && refLabel.contains(receiver) ? 'label' : '';
+"#;
 
-const FORM_CONTROL_RELATION_JS: &str = r#"function(other) {
-    if (!other) return false;
-    if (other === this) return true;
-    const INTERACTIVE = 'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [contenteditable]:not([contenteditable="false"])';
+const FORM_CONTROL_RELATION_BODY_JS: &str = r#"
+    const receiver = receiverOf(other);
+    if (!receiver) return '';
+    if (receiver === this) return 'self';
+    const INTERACTIVE = 'a[href], button, input, select, textarea, summary, video[controls], audio[controls], [role="button"], [role="link"], [contenteditable]:not([contenteditable="false"])';
     const isInteractive = (n) => Boolean(n && n.nodeType === 1 && n.matches && n.matches(INTERACTIVE));
     const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
     // Allow non-interactive descendants of the target control itself (e.g. custom role="checkbox").
-    for (let n = other; n; n = up(n)) {
-        if (n === this) return true;
+    for (let n = receiver; n; n = up(n)) {
+        if (n === this) return 'self';
         if (isInteractive(n)) break;
     }
     // Allow an associated <label> only when no other interactive element sits
     // between the hit-test receiver and that label.
-    const receiverLabel = other.closest ? other.closest('label') : null;
-    if (!receiverLabel || receiverLabel.control !== this) return false;
-    for (let n = other; n && n !== receiverLabel; n = up(n)) {
-        if (n !== this && isInteractive(n)) return false;
+    const receiverLabel = receiver.closest ? receiver.closest('label') : null;
+    if (!receiverLabel || receiverLabel.control !== this) return '';
+    for (let n = receiver; n && n !== receiverLabel; n = up(n)) {
+        if (n !== this && isInteractive(n)) return '';
     }
-    return true;
-}"#;
+    return 'label';
+"#;
+
+/// Centers of an element's content quads, largest first, rounded to whole
+/// pixels and deduplicated: the points a press on it can try.
+fn ordered_quad_centers(quads: impl Iterator<Item = [f64; 8]>) -> Vec<ClickPoint> {
+    let mut quads = quads.collect::<Vec<_>>();
+    quads.sort_by(|left, right| quad_area(right).total_cmp(&quad_area(left)));
+    let mut points: Vec<ClickPoint> = Vec::new();
+    for quad in quads {
+        let point = whole_pixels(quad_center(&quad));
+        if !points.contains(&point) {
+            points.push(point);
+        }
+    }
+    points
+}
 
 /// Whether the frame that would receive the press is the one the ref embeds.
 /// Clicking an iframe element presses into the frame it owns, and a frame owned
@@ -631,9 +762,152 @@ fn child_frames(node: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
+/// Same placement as [`place_with_relation`], but first tries the point page
+/// script chose, `nudge` away from the element's centre (a visible part of a
+/// covered element, or a human landing offset). That point is pressed only
+/// when the browser confirms it reaches the element; otherwise the centre is
+/// placed and checked as usual.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn place_with_relation_nudged(
+    client: &CdpClient,
+    dispatch_session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    measured: &mut ClickPoint,
+    nudge: (f64, f64),
+    target: &str,
+    relation: Relation,
+) -> Result<bool, String> {
+    if nudge.0.abs() >= 0.5 || nudge.1.abs() >= 0.5 {
+        if let Some((point, through_label)) = nudged_press(
+            client,
+            dispatch_session,
+            frame_id,
+            backend_node_id,
+            *measured,
+            nudge,
+            target,
+            relation,
+        )
+        .await
+        {
+            *measured = point;
+            return Ok(through_label);
+        }
+    }
+    place_with_relation(
+        client,
+        dispatch_session,
+        frame_id,
+        backend_node_id,
+        measured,
+        target,
+        relation,
+    )
+    .await
+}
+
+/// The nudged press point and whether it lands on a label, when the browser
+/// would deliver a press there to the element. The nudge is measured from the
+/// centre of the box around every content quad, which is the centre page
+/// script measures; an element in the session's root frame with no box keeps
+/// its page-script centre.
+#[allow(clippy::too_many_arguments)]
+async fn nudged_press(
+    client: &CdpClient,
+    session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    measured: ClickPoint,
+    nudge: (f64, f64),
+    target: &str,
+    relation: Relation,
+) -> Option<(ClickPoint, bool)> {
+    let tree = frame_tree(client, session).await.ok()?;
+    let root_frame = root_frame_id(&tree)?.to_string();
+    let ref_frame = frame_id.unwrap_or(&root_frame);
+    let anchor = match content_quads(client, session, backend_node_id).await.ok()? {
+        Some(quads) if !quads.is_empty() => bounds_center(&quads)?,
+        _ if ref_frame == root_frame => measured,
+        _ => return None,
+    };
+    let point = whole_pixels(ClickPoint {
+        x: anchor.x + nudge.0,
+        y: anchor.y + nudge.1,
+    });
+    let (origin_x, origin_y) = viewport_origin(client, session).await.ok()?;
+    let receiver = hit_test(client, session, point, origin_x, origin_y, target)
+        .await
+        .ok()?;
+    let through_label = confirm_receiver(
+        client,
+        session,
+        &tree,
+        ref_frame,
+        &receiver,
+        point,
+        backend_node_id,
+        target,
+        relation,
+    )
+    .await
+    .ok()?;
+    Some((point, through_label))
+}
+
+/// The element's content quads, in CSS pixels of `session`'s root viewport.
+async fn content_quads(
+    client: &CdpClient,
+    session: &str,
+    backend_node_id: i64,
+) -> Result<Option<Vec<[f64; 8]>>, String> {
+    let response = client
+        .send_command(
+            "DOM.getContentQuads",
+            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
+            Some(session),
+        )
+        .await
+        .map_err(|error| format!("Cannot read where the element sits in the page: {}", error))?;
+    Ok(response
+        .get("quads")
+        .and_then(Value::as_array)
+        .map(|quads| quads.iter().filter_map(quad).collect()))
+}
+
+/// Center of the box that bounds every quad.
+fn bounds_center(quads: &[[f64; 8]]) -> Option<ClickPoint> {
+    let mut corners = quads
+        .iter()
+        .flat_map(|quad| (0..4).map(move |corner| (quad[corner * 2], quad[corner * 2 + 1])));
+    let (x, y) = corners.next()?;
+    let (mut left, mut top, mut right, mut bottom) = (x, y, x, y);
+    for (x, y) in corners {
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x);
+        bottom = bottom.max(y);
+    }
+    Some(ClickPoint {
+        x: (left + right) / 2.0,
+        y: (top + bottom) / 2.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bounds_center_spans_every_line_box() {
+        let short = [0.0, 0.0, 20.0, 0.0, 20.0, 10.0, 0.0, 10.0];
+        let long = [0.0, 10.0, 200.0, 10.0, 200.0, 20.0, 0.0, 20.0];
+        close(
+            bounds_center(&[short, long]).unwrap(),
+            ClickPoint { x: 100.0, y: 10.0 },
+        );
+        assert_eq!(bounds_center(&[]), None);
+    }
 
     fn close(actual: ClickPoint, expected: ClickPoint) {
         assert!(
@@ -688,17 +962,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bounds_center_spans_every_line_box() {
-        let short = [0.0, 0.0, 20.0, 0.0, 20.0, 10.0, 0.0, 10.0];
-        let long = [0.0, 10.0, 200.0, 10.0, 200.0, 20.0, 0.0, 20.0];
-        close(
-            bounds_center(&[short, long]).unwrap(),
-            ClickPoint { x: 100.0, y: 10.0 },
-        );
-        assert_eq!(bounds_center(&[]), None);
-    }
-
-    #[test]
     fn test_quad_rejects_values_that_are_not_four_corners() {
         assert_eq!(quad(&serde_json::json!([0, 0, 1, 1])), None);
         assert_eq!(quad(&serde_json::json!("0 0 1 1")), None);
@@ -728,5 +991,73 @@ mod tests {
         assert!(!frame_subtree_contains(&tree, "outer", "sibling"));
         assert!(!frame_subtree_contains(&tree, "outer", "root"));
         assert!(!frame_subtree_contains(&tree, "missing", "root"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign: click resolution
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn campaign_pseudo_element_receiver_normalized_on_both_relations() {
+        for relation in [Relation::Element, Relation::FormControl] {
+            let js = relation.source();
+            assert!(js.starts_with("function(other) {"));
+            assert_eq!(
+                js.matches("instanceof CSSPseudoElement").count(),
+                1,
+                "one guard per relation"
+            );
+            assert!(js.contains("const element = receiver.element;"));
+            assert!(
+                js.contains(
+                    "return typeof Element !== 'undefined' && element instanceof Element ? element : null;"
+                ),
+                "a pseudo-element with no branded Element owner fails closed"
+            );
+            assert!(
+                js.contains("return receiver.nodeType === 1 ? receiver : null;"),
+                "a non-node receiver is never accepted"
+            );
+            let guard = js.find("receiverOf(other)").unwrap();
+            assert!(guard < js.find("if (receiver === this) return 'self';").unwrap());
+            assert!(!js.contains("other === this"));
+            assert!(!js.contains("other.closest"));
+            // The verdict says whether a label activated the element, so a
+            // press delivered to a label is known not to be a missed press.
+            assert!(js.contains("return 'self';"));
+            assert!(js.contains("return 'label';"));
+            assert!(js.contains("return '';"));
+        }
+    }
+
+    #[test]
+    fn campaign_relation_verdicts_map_to_delivery() {
+        let verdict = |text: &str| Value::String(text.to_string());
+        assert_eq!(
+            accepted_by(Some(&verdict("self"))),
+            Some(AcceptedBy::Element)
+        );
+        assert_eq!(
+            accepted_by(Some(&verdict("label"))),
+            Some(AcceptedBy::Label)
+        );
+        assert_eq!(accepted_by(Some(&verdict(""))), None);
+        assert_eq!(accepted_by(Some(&verdict("true"))), None);
+        assert_eq!(accepted_by(Some(&Value::Bool(true))), None);
+        assert_eq!(accepted_by(None), None);
+    }
+
+    #[test]
+    fn campaign_label_quad_centers_try_largest_first_and_dedupe() {
+        let small = [0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0];
+        let large = [10.0, 10.0, 30.0, 10.0, 30.0, 20.0, 10.0, 20.0];
+        assert_eq!(
+            ordered_quad_centers([small, large, large].into_iter()),
+            vec![
+                ClickPoint { x: 20.0, y: 15.0 },
+                ClickPoint { x: 1.0, y: 1.0 }
+            ]
+        );
+        assert!(ordered_quad_centers(std::iter::empty()).is_empty());
     }
 }
