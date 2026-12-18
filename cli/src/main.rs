@@ -76,6 +76,12 @@ fn print_json_error_with_type(message: impl AsRef<str>, error_type: &str) {
     }));
 }
 
+fn attach_adopt_tab_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
+    if flags.adopt_tab && flags.auto_connect_applies() {
+        cmd["adoptTab"] = json!(true);
+    }
+}
+
 /// Prints a daemon start failure. Admission refusals keep a machine-readable
 /// type in JSON mode so an agent can react without parsing prose.
 fn print_daemon_start_error(flags: &Flags, message: &str) {
@@ -492,6 +498,10 @@ fn validate_restore_settings(flags: &Flags) -> Result<(), (&'static str, String)
 }
 
 fn incompatible_launch_mode_error(flags: &Flags) -> Option<&'static str> {
+    if let Some(conflict) = flags.auto_connect_tab_conflict() {
+        return Some(conflict);
+    }
+
     // Only targets that will apply count: a target on the command line wins
     // over environment and config defaults, and two defaults resolve by
     // precedence, so neither is a conflict.
@@ -2074,6 +2084,8 @@ fn main() {
     attach_plugins_to_command(&mut cmd, &flags.plugins);
     attach_capabilities_to_command(&mut cmd, &flags);
 
+    attach_adopt_tab_to_command(&mut cmd, &flags);
+
     // Validate the settings before a daemon starts: a bad restore key or save
     // policy must not leave one behind.
     if let Err((error_type, message)) = validate_restore_settings(&flags) {
@@ -2150,6 +2162,7 @@ fn main() {
         }
         exit(1);
     }
+    flags.apply_auto_connect_tab_policy();
 
     if let Some(ref ca_path) = flags.ca_cert {
         if let Err(msg) = ca_bundle::load(ca_path) {
@@ -2549,6 +2562,8 @@ fn run_batch(
         if Some(i) == observe_at {
             parsed["observe"] = json!(true);
         }
+
+        attach_adopt_tab_to_command(&mut parsed, flags);
 
         match send_command_with_respawn(parsed, &flags.session, daemon_opts) {
             Ok(resp) => {
@@ -3696,6 +3711,42 @@ mod tests {
         flags.provider = None;
         flags.auto_connect = false;
         flags
+    }
+
+    #[test]
+    fn auto_connect_pins_through_the_settings_patch_and_adopt_opts_out() {
+        let cmd = json!({ "action": "tab_list" });
+        let pin = |flags: &Flags| {
+            command_settings(flags, &cmd)
+                .to_wire()
+                .and_then(|wire| wire.get("pin-tab").cloned())
+        };
+
+        let args: Vec<String> = ["--auto-connect", "open", "x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut flags = crate::flags::parse_flags(&args);
+        flags.apply_auto_connect_tab_policy();
+        let mut envelope = cmd.clone();
+        attach_adopt_tab_to_command(&mut envelope, &flags);
+        assert_eq!(pin(&flags), Some(json!(true)));
+        assert!(envelope.get("adoptTab").is_none());
+
+        let args: Vec<String> = ["--auto-connect", "--adopt-tab", "open", "x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut flags = crate::flags::parse_flags(&args);
+        flags.apply_auto_connect_tab_policy();
+        let mut envelope = cmd.clone();
+        attach_adopt_tab_to_command(&mut envelope, &flags);
+        assert_eq!(
+            pin(&flags),
+            Some(json!(false)),
+            "adopt must clear a sticky pin"
+        );
+        assert_eq!(envelope["adoptTab"], true);
     }
 
     #[test]

@@ -139,13 +139,15 @@ MCP tools pass typed values literally where they are emitted as positionals (`fi
 
 Visible-label matching treats non-breaking and ordinary spaces equivalently.
 
+`fill` and `type` fail when the target cannot take focus because it is hidden or disabled; they do not type into whichever field holds the focus. `fill` sets a date, time, month, week, color, range or select field directly, for example `agent-browser fill @e5 "1998-03-15"`. A value in the wrong format fails, names the expected format and leaves the field as it was. On an editable region, `fill` replaces the existing content.
+
 Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, run a fresh snapshot, then retry the original action. Click and dblclick fail, instead of reporting success, when the element is hidden, disabled, or outside the viewport. `click --new-tab` opens the link's URL directly, so these checks do not apply to it.
 
 A click or dblclick result includes `dialogOpened: true` when a page dialog interrupts the action. On Firefox, this also applies to `tap` and `drag`; an interrupted drag returns `dragged: false`, and with `--no-auto-dialog` a `dblclick` whose first click opens a dialog delivers the second click after the dialog closes. `press`, `clipboard copy`, and `clipboard paste` report `dialogOpened: true` the same way, and release the keys they still owe once the dialog closes. Other keyboard commands do not wait for a dialog. Resolve the dialog before sending the next page action.
 
 `scroll` reports the movement it measured, for example `{"scrolled": true, "x": 0, "y": 120}`, from the element or page that actually moved; the target is tried first, even when it hides its overflow, and an ancestor that hides its overflow is skipped.
 
-`--button` presses `left` (default), `right`, `middle`, `back`, or `forward`; a right click fires the page's `contextmenu` event and a middle click fires `auxclick`. `--modifiers` holds `alt`, `control` (alias `ctrl`), `meta` (aliases `cmd`, `command`), and `shift` during the click, joined by a comma or a plus, such as `control,shift`. Flags go before or after the selector, unknown flags are rejected, and `--new-tab` cannot be combined with `--button` or `--modifiers`. `dblclick` takes `--button`, `--modifiers`, and `--human`, follows the session input mode, and sends two full clicks, so the page receives `click`, `click`, `dblclick`. On macOS, `control` click opens the context menu, so use `meta` for a click that opens a link in a new tab; on Windows and Linux that key is `control`.
+`--button` presses `left` (default), `right`, `middle`, `back`, or `forward`; a right click fires the page's `contextmenu` event and a middle click fires `auxclick`. `--modifiers` holds `alt`, `control` (alias `ctrl`), `meta` (aliases `cmd`, `command`), and `shift` during the click, joined by a comma or a plus, such as `control,shift`. Flags go before or after the selector, unknown flags are rejected, and `--new-tab` cannot be combined with `--button` or `--modifiers`. `dblclick` takes `--button`, `--modifiers`, `--human`, and `--seed`, follows the session input mode, and sends two full clicks, so the page receives `click`, `click`, `dblclick`. On macOS, `control` click opens the context menu, so use `meta` for a click that opens a link in a new tab; on Windows and Linux that key is `control`.
 
 ## Get Information
 
@@ -239,7 +241,9 @@ agent-browser mouse move 100 200      # Move over the target
 agent-browser mouse wheel 100         # Scroll at the current tracked pointer
 ```
 
-Use `--human` with `click` or `drag` when pointer-path events matter. Movement starts at the current cursor position and ends at the target; `mouse move --seed` makes the path reproducible. `--duration` is the target total duration, including browser response time; a slow browser can still extend it.
+Use `--human [natural|careful]` and `--seed <n>` with `click`, `dblclick`, `drag`, `hover`, `mouse move`, `type`, or `keyboard type` when pointer-path or per-key events matter. `natural` is the default. Pointer movement is curved, uses a minimum-jerk speed profile, whole-pixel steps 7 to 13 ms apart, and a Fitts' law duration, with an occasional overshoot or undershoot and short correction, a pause before pressing, and a varied press duration. The landing point stays inside the visible target. Typing uses uneven key intervals (about 125 ms natural, 210 ms careful), pauses between words, occasional thinking pauses, and occasional typos corrected with Backspace; a wrong Chinese character is a same-sound one fixed immediately. Password, card, and one-time-code fields never get typos. `type --keys` sends real key events without the pacing. Plain `type` is unchanged. In a background tab, `hover` events stay queued until the next click or until the tab renders; the response notes this.
+
+ Movement starts at the current cursor position and ends at the target; `mouse move --seed` makes the path reproducible. `--duration` is the target total duration, including browser response time; a slow browser can still extend it.
 
 The wheel starts at `0,0`; move the pointer first to scroll elsewhere. Failed wheel dispatches leave the tracked pointer unchanged.
 
@@ -253,6 +257,8 @@ agent-browser find role heading text --name "Skills"     # implicit roles work: 
 agent-browser find text "Sign In" click
 agent-browser find text "Sign In" click --exact      # Exact match only
 agent-browser find label "Email" fill "user@test.com"
+agent-browser find label "Option" fill --exact -- --name  # Enter the literal text --name
+agent-browser find near "邮箱" fill "user@test.com"   # plain text beside the field, no real label
 agent-browser find placeholder "Search" fill "query"
 agent-browser find alt "Logo" click
 agent-browser find title "Close" click
@@ -351,6 +357,7 @@ Flows live in `~/.agent-browser/flows/<origin>/<name>.json` (override with `AGEN
 agent-browser tab                              # List tabs with tabId and label
 agent-browser tab new [url]                    # New tab
 agent-browser tab new --label docs [url]       # New tab with a memorable label
+agent-browser tab claim --url <url> [--title <text>]  # Bind the session to one already-open tab and pin it
 agent-browser tab t2                           # Switch to tab by id
 agent-browser tab docs                         # Switch to tab by label
 agent-browser tab close                        # Close current tab
@@ -381,6 +388,8 @@ Labels are never auto-generated, never rewritten on navigation, and must be uniq
 A new tab is followed (becomes the active tab) only when the active tab opens it while an activating command runs: `click`, `dblclick`, `tap`, `press`, `keydown`, `keyup`, mouse press or release, `dispatch`, `eval`, or `find` with `click`. That includes a popup the page opens by itself while one of those commands runs, such as during a slow `eval`, because the browser reports the same opener for both. A tab that appears at any other time, such as a timer popup, ad, or chat widget between commands or during `type`, `fill`, `hover`, `scroll`, or `wait`, or a tab a click opens only after the command has returned, is registered in the background, the session keeps its tab and refs, and the response warns ``New tab t2 opened in the background. Switch to it with `tab t2`.`` Every active tab change, including `tab t2`, clears the previous snapshot's refs, so run `snapshot` again. A change that no tab command asked for, such as following a tab a click opened or returning after the active tab was closed, is named in the warning ``Active tab is now t2. Refs from the previous tab were cleared; run `snapshot`.`` Sessions with `--pin-tab` never follow a discovered tab.
 
 Tabs opened through `tab new` or `click --new-tab` inherit the session's setup before their first document loads: user agent, `set headers`, `set credentials`, origin-scoped `--headers`, init scripts, `route` rules, and emulation overrides (color scheme, timezone, locale, geolocation, offline). Turning offline mode off or setting headers to `{}` restores the default setup for future tabs.
+
+`tab claim` binds the session to a tab that is already open without moving or focusing it, and pins the session. The URL is matched exactly first, then as a case-insensitive substring; `--title` narrows it. Zero matches or more than one fail closed, and a tab pinned by another live session is refused.
 
 `tab list --json` also reports each tab's CDP `targetId`, accepted anywhere a tab ref is accepted (`tab <targetId>`, `tab close <targetId>`). Target ids stay stable across daemon restarts, unlike `t<N>` ids, which are per-daemon counters. With `--pin-tab` the session is pinned to its bound tab: if that tab is closed, commands fail with a `tab_gone` error instead of falling back to another tab, and `tab new` or `tab list` recover. JSON errors include `code: "tab_gone"` and a recovery object with `data.targetId` plus optional sanitized `data.lastUrl`; batch uses `result` for the same object.
 
@@ -647,7 +656,8 @@ agent-browser --use-system-ca         # OS trust store for CLI requests (read, i
 agent-browser --hide-scrollbars false # Keep native scrollbars visible in headless Chromium screenshots
 agent-browser --smooth-scrolling true # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
 agent-browser --engine <name> ...     # chrome (default), lightpanda, obscura, firefox
-agent-browser --auto-connect ...      # Connect to an already-running Chrome
+agent-browser --auto-connect ...      # Connect to a running Chrome; works in its own pinned tab, never the tab in view
+agent-browser --adopt-tab ...         # With --auto-connect: work in the tab in view instead of a new one
 agent-browser --no-auto-connect ...   # Return an --auto-connect session to a local launch
 agent-browser --profile <name|path>   # Use a Chrome profile (login state survives)
 agent-browser --state <path> ...      # Load saved auth state from JSON

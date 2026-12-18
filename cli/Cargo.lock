@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agent-browser"
-version = "0.45.1"
+version = "0.45.1+slipwing.0.6.0"
 dependencies = [
  "aes-gcm",
  "async-trait",

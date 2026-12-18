@@ -93,6 +93,8 @@ const DOCUMENTED_ACTIONS: &[&str] = &[
     "tab_switch",
     "tab_close",
     "tab_keep",
+    "tab_claim",
+    "getbynear",
     "viewport",
     "user_agent",
     "set_media",

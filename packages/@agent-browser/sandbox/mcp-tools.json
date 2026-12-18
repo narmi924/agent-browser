@@ -358,8 +358,16 @@
           },
           "human": {
             "default": false,
-            "description": "Approach the target with seeded, curved mouse movement.",
+            "description": "Use the seeded human input model: curved path, minimum-jerk speed, pause before pressing.",
             "type": "boolean"
+          },
+          "humanProfile": {
+            "description": "Human input style. Defaults to natural.",
+            "enum": [
+              "natural",
+              "careful"
+            ],
+            "type": "string"
           },
           "modifiers": {
             "description": "Modifier keys held during the click: alt, control, meta, shift. Aliases ctrl, cmd and command, any case, and lists such as ctrl+shift are accepted.",
@@ -377,6 +385,11 @@
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
+          },
+          "seed": {
+            "description": "Seed for reproducible human input.",
+            "minimum": 0,
+            "type": "integer"
           },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
@@ -810,8 +823,16 @@
           },
           "human": {
             "default": false,
-            "description": "Approach the target with seeded, curved mouse movement.",
+            "description": "Use the seeded human input model: curved path, minimum-jerk speed, pause before pressing.",
             "type": "boolean"
+          },
+          "humanProfile": {
+            "description": "Human input style. Defaults to natural.",
+            "enum": [
+              "natural",
+              "careful"
+            ],
+            "type": "string"
           },
           "modifiers": {
             "description": "Modifier keys held during the click: alt, control, meta, shift. Aliases ctrl, cmd and command, any case, and lists such as ctrl+shift are accepted.",
@@ -824,6 +845,11 @@
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
+          },
+          "seed": {
+            "description": "Seed for reproducible human input.",
+            "minimum": 0,
+            "type": "integer"
           },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
@@ -1175,12 +1201,25 @@
         "properties": {
           "human": {
             "default": false,
-            "description": "Use seeded, curved mouse movement.",
+            "description": "Use the seeded human input model: curved path, minimum-jerk speed, pause before pressing.",
             "type": "boolean"
+          },
+          "humanProfile": {
+            "description": "Human input style. Defaults to natural.",
+            "enum": [
+              "natural",
+              "careful"
+            ],
+            "type": "string"
           },
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
+          },
+          "seed": {
+            "description": "Seed for reproducible human input.",
+            "minimum": 0,
+            "type": "integer"
           },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
@@ -1326,6 +1365,7 @@
               "role",
               "text",
               "label",
+              "near",
               "placeholder",
               "alt",
               "title",
@@ -1353,7 +1393,7 @@
             "type": "string"
           },
           "value": {
-            "description": "Role, text, label, selector, or test id.",
+            "description": "Role, text, label, nearby text, selector, or test id.",
             "type": "string"
           }
         },
@@ -1920,9 +1960,27 @@
       "description": "Hover an element.",
       "inputSchema": {
         "properties": {
+          "human": {
+            "default": false,
+            "description": "Use the seeded human input model: curved path, minimum-jerk speed, pause before pressing.",
+            "type": "boolean"
+          },
+          "humanProfile": {
+            "description": "Human input style. Defaults to natural.",
+            "enum": [
+              "natural",
+              "careful"
+            ],
+            "type": "string"
+          },
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
+          },
+          "seed": {
+            "description": "Seed for reproducible human input.",
+            "minimum": 0,
+            "type": "integer"
           },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
@@ -2102,12 +2160,30 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Type text at the current focus using real key events.",
+      "description": "Type text at the current focus using real key events: keyDown, char, and keyUp for every character a key can produce, insertText only for the rest.",
       "inputSchema": {
         "properties": {
+          "human": {
+            "default": false,
+            "description": "Use the seeded human input model: curved path, minimum-jerk speed, pause before pressing.",
+            "type": "boolean"
+          },
+          "humanProfile": {
+            "description": "Human input style. Defaults to natural.",
+            "enum": [
+              "natural",
+              "careful"
+            ],
+            "type": "string"
+          },
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
+          },
+          "seed": {
+            "description": "Seed for reproducible human input.",
+            "minimum": 0,
+            "type": "integer"
           },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
@@ -2232,8 +2308,16 @@
           },
           "human": {
             "default": false,
-            "description": "Add a seeded perpendicular curve.",
+            "description": "Use the seeded human input model; with durationMs or steps, add a seeded perpendicular curve instead.",
             "type": "boolean"
+          },
+          "humanProfile": {
+            "description": "Human input style. Defaults to natural.",
+            "enum": [
+              "natural",
+              "careful"
+            ],
+            "type": "string"
           },
           "seed": {
             "description": "Seed for reproducible human movement.",
@@ -4335,6 +4419,39 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Bind the session to one already-open tab and pin it. Fails closed unless exactly one tab matches the URL (a partial match, or an exact match that beats partial ones) and optional title.",
+      "inputSchema": {
+        "properties": {
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Part of the tab title.",
+            "type": "string"
+          },
+          "url": {
+            "description": "URL or part of a URL.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "name": "agent_browser_tab_claim",
+      "profiles": [
+        "core",
+        "tabs"
+      ],
+      "title": "Tab claim"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Close a tab by id (t1), label, or CDP target id. Omit to close the current tab.",
       "inputSchema": {
         "properties": {
@@ -4635,9 +4752,32 @@
             "minimum": 0,
             "type": "integer"
           },
+          "human": {
+            "default": false,
+            "description": "Use the seeded human input model: curved path, minimum-jerk speed, pause before pressing.",
+            "type": "boolean"
+          },
+          "humanProfile": {
+            "description": "Human input style. Defaults to natural.",
+            "enum": [
+              "natural",
+              "careful"
+            ],
+            "type": "string"
+          },
+          "keys": {
+            "default": false,
+            "description": "Send a full key press for every character a key can produce; use insertText only for characters no key produces, such as Chinese. Plain type inserts printable text.",
+            "type": "boolean"
+          },
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
+          },
+          "seed": {
+            "description": "Seed for reproducible human input.",
+            "minimum": 0,
+            "type": "integer"
           },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",

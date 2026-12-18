@@ -34,6 +34,8 @@ pub mod bidi;
 pub mod flow;
 pub mod forms;
 #[allow(dead_code)]
+pub mod human;
+#[allow(dead_code)]
 pub mod inspect_server;
 #[allow(dead_code)]
 pub mod interaction;
@@ -52,6 +54,8 @@ pub(crate) mod poppy_proxy;
 pub mod providers;
 #[allow(dead_code)]
 pub mod react;
+#[allow(dead_code)]
+pub mod receipt;
 #[allow(dead_code)]
 pub mod recording;
 #[allow(dead_code)]

@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::click_point::{
-    place_label_in_dispatch_viewport, place_with_relation, ClickPoint, Relation,
+    place_label_in_dispatch_viewport, place_with_relation_nudged, ClickPoint, Relation,
 };
 use super::dom_walk::DOM_ACCESS_JS;
 
@@ -19,6 +19,8 @@ pub struct RefEntry {
     pub nth: Option<usize>,
     pub selector: Option<String>,
     pub frame_id: Option<String>,
+    /// Nearest visible text before an unnamed form control (`snapshot -i`).
+    pub near: Option<String>,
     allow_role_fallback: bool,
     loader_id: Option<String>,
 }
@@ -90,14 +92,24 @@ impl RefMap {
                 name: name.to_string(),
                 nth,
                 selector: None,
-                frame_id: frame_id.map(str::to_string),
+                frame_id: frame_id.map(|s| s.to_string()),
+                near: None,
                 allow_role_fallback: true,
                 loader_id: None,
             },
         );
     }
 
-    /// Add a ref that must keep resolving to this exact backend node.
+    /// Record the near text shown for this ref in the snapshot.
+    pub fn set_near(&mut self, ref_id: &str, near: &str) {
+        if let Some(entry) = self.map.get_mut(ref_id) {
+            entry.near = Some(near.to_string());
+        }
+    }
+
+    /// Add a ref that must keep resolving to this exact backend node. This is
+    /// used for actions that select a concrete DOM node before interacting;
+    /// falling back by role/name could silently target a different element.
     pub fn add_exact_backend_node(&mut self, ref_id: String, backend_node_id: i64) {
         self.add_exact_backend_node_in_frame(ref_id, backend_node_id, None);
     }
@@ -118,6 +130,7 @@ impl RefMap {
                 nth: None,
                 selector: None,
                 frame_id: frame_id.map(str::to_string),
+                near: None,
                 allow_role_fallback: false,
                 loader_id: None,
             },
@@ -602,7 +615,8 @@ async fn resolve_center_in_same_process_frame(
     frame_id: &str,
     selector: &str,
     require_actionable: bool,
-) -> Result<(f64, f64), String> {
+    jitter: Option<(f64, f64)>,
+) -> Result<ResolvedPoint, String> {
     let object_id =
         resolve_object_in_same_process_frame(client, host_session, frame_id, selector).await?;
 
@@ -626,12 +640,15 @@ async fn resolve_center_in_same_process_frame(
             backend_node_id,
             &object_id,
             selector,
-            require_actionable,
+            Aim {
+                require_actionable,
+                jitter,
+            },
             Relation::Element,
         )
         .await?
         .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
-        Ok((placed.point.x, placed.point.y))
+        Ok(placed.resolved())
     }
     .await;
 
@@ -825,8 +842,8 @@ async fn resolve_ref_center(
     ref_id: &str,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-    require_actionable: bool,
-) -> Result<(f64, f64, String), String> {
+    aim: Aim,
+) -> Result<(ResolvedPoint, String), String> {
     let effective_session_id = match entry.frame_id.as_deref() {
         Some(fid) => find_frame_host_session(client, session_id, fid, iframe_sessions).await?,
         None => session_id.to_string(),
@@ -845,16 +862,12 @@ async fn resolve_ref_center(
                 backend_node_id,
                 &object_id,
                 selector_or_ref,
-                require_actionable,
+                aim,
                 Relation::Element,
             )
             .await?
             {
-                return Ok((
-                    placed.point.x,
-                    placed.point.y,
-                    effective_session_id.to_string(),
-                ));
+                return Ok((placed.resolved(), effective_session_id.to_string()));
             }
         }
         // backend_node_id is stale; re-query the accessibility tree below
@@ -884,16 +897,31 @@ async fn resolve_ref_center(
         fresh_id,
         &object_id,
         selector_or_ref,
-        require_actionable,
+        aim,
         Relation::Element,
     )
     .await?
     .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    Ok((
-        placed.point.x,
-        placed.point.y,
-        effective_session_id.to_string(),
-    ))
+    Ok((placed.resolved(), effective_session_id.to_string()))
+}
+
+/// Where an interaction should land: a point inside the target's visible
+/// area, the CDP session the point is relative to, and the target's smaller
+/// dimension (the width term for Fitts' law).
+#[derive(Debug, Clone)]
+pub struct ElementPoint {
+    pub x: f64,
+    pub y: f64,
+    pub session_id: String,
+    pub target_size: f64,
+}
+
+/// How a point is chosen: whether an unactionable target fails, and the
+/// human landing offset to apply (see `RESOLVE_CLICK_POINT_JS`).
+#[derive(Debug, Clone, Copy)]
+struct Aim {
+    require_actionable: bool,
+    jitter: Option<(f64, f64)>,
 }
 
 pub async fn resolve_element_center(
@@ -904,23 +932,63 @@ pub async fn resolve_element_center(
     iframe_sessions: &HashMap<String, String>,
     require_actionable: bool,
 ) -> Result<(f64, f64, String), String> {
+    let point = resolve_element_point(
+        client,
+        session_id,
+        ref_map,
+        selector_or_ref,
+        iframe_sessions,
+        require_actionable,
+        None,
+    )
+    .await?;
+    Ok((point.x, point.y, point.session_id))
+}
+
+/// Find the point an interaction with `selector_or_ref` should land on. The
+/// element is scrolled in and the page allowed to settle; the centre is used
+/// when a hit test there reaches the element, otherwise its visible area is
+/// searched for the reachable point closest to the centre. `jitter` moves the
+/// landing point away from that point by fractions of the reachable extent
+/// (see `RESOLVE_CLICK_POINT_JS`), staying on the element.
+pub async fn resolve_element_point(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &RefMap,
+    selector_or_ref: &str,
+    iframe_sessions: &HashMap<String, String>,
+    require_actionable: bool,
+    jitter: Option<(f64, f64)>,
+) -> Result<ElementPoint, String> {
+    let point = |resolved: ResolvedPoint, session: &str| ElementPoint {
+        x: resolved.x,
+        y: resolved.y,
+        session_id: session.to_string(),
+        target_size: resolved.size,
+    };
+    let aim = Aim {
+        require_actionable,
+        jitter,
+    };
+    wait_for_page_transition(client, session_id).await;
     if let Some(ref_id) = parse_ref(selector_or_ref) {
         let entry = ref_map.resolve_entry(session_id, &ref_id)?;
         ensure_ref_document_current(client, session_id, &ref_id, entry, iframe_sessions).await?;
-        let point = resolve_ref_center(
+        let resolved = resolve_ref_center(
             client,
             session_id,
             entry,
             &ref_id,
             selector_or_ref,
             iframe_sessions,
-            require_actionable,
+            aim,
         )
         .await;
         // A document replaced during resolution explains a failure here and
         // would have been re-queried by the fallback on success.
         ensure_ref_document_current(client, session_id, &ref_id, entry, iframe_sessions).await?;
-        return point;
+        let (resolved, session) = resolved?;
+        return Ok(point(resolved, &session));
     }
 
     // CSS selector: honor an active `frame <sel>` selection.
@@ -930,25 +998,62 @@ pub async fn resolve_element_center(
         // Cross-process iframe: its dedicated session's main frame IS the
         // iframe, so plain document-rooted resolution works there.
         if iframe_sessions.get(&frame_id).map(String::as_str) == Some(host_session.as_str()) {
-            let (x, y) =
-                resolve_by_selector(client, &host_session, selector_or_ref, require_actionable)
-                    .await?;
-            return Ok((x, y, host_session));
+            let resolved = resolve_by_selector(
+                client,
+                &host_session,
+                selector_or_ref,
+                require_actionable,
+                jitter,
+            )
+            .await?;
+            return Ok(point(resolved, &host_session));
         }
-        let (x, y) = resolve_center_in_same_process_frame(
+        let resolved = resolve_center_in_same_process_frame(
             client,
             &host_session,
             &frame_id,
             selector_or_ref,
             require_actionable,
+            jitter,
         )
         .await?;
-        return Ok((x, y, host_session));
+        return Ok(point(resolved, &host_session));
     }
-    let (x, y) =
-        resolve_by_selector(client, session_id, selector_or_ref, require_actionable).await?;
-    Ok((x, y, session_id.to_string()))
+    let resolved = resolve_by_selector(
+        client,
+        session_id,
+        selector_or_ref,
+        require_actionable,
+        jitter,
+    )
+    .await?;
+    Ok(point(resolved, session_id))
 }
+
+/// While a view transition runs, the page shows a captured image that takes
+/// every hit, so input sent then reaches no element. Wait for it to finish,
+/// at most `PAGE_TRANSITION_WAIT_MS`. Best effort: a page without one, or a
+/// failed evaluation, returns at once.
+async fn wait_for_page_transition(client: &CdpClient, session_id: &str) {
+    let expression = format!(
+        "(async () => {{ const t = document.activeViewTransition; if (!t) return false; \
+         await Promise.race([t.finished.catch(() => {{}}), new Promise(r => setTimeout(r, {PAGE_TRANSITION_WAIT_MS}))]); \
+         return true; }})()"
+    );
+    let _ = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(serde_json::json!({
+                "expression": expression,
+                "awaitPromise": true,
+                "returnByValue": true,
+            })),
+            Some(session_id),
+        )
+        .await;
+}
+
+const PAGE_TRANSITION_WAIT_MS: u64 = 3000;
 
 /// Origin of a CDP session's viewport in the recorded page's CSS coordinates.
 /// Input sent to an OOPIF is local to that session; cursor history is page-local.
@@ -1042,26 +1147,41 @@ async fn resolve_node_object_id(
     resolved.object.object_id
 }
 
+/// A ref's press point as page script measured it in the element's own top
+/// document: the element's centre there, and the offset from that centre to
+/// the point chosen for the press (a visible part of a covered element, or a
+/// human landing offset).
+struct NodePoint {
+    centre: ClickPoint,
+    nudge: (f64, f64),
+    size: f64,
+}
+
 /// Press point for a resolved node: scroll it in, wait for the page to settle,
 /// and report why the point cannot be pressed before input is dispatched.
+/// Whether the press reaches the element is left to the browser hit test in
+/// [`place_in_dispatch_viewport`].
 async fn node_click_point(
     client: &CdpClient,
     session_id: &str,
     object_id: &str,
     target: &str,
-    require_actionable: bool,
-) -> Result<Option<ClickPoint>, String> {
+    aim: Aim,
+) -> Result<Option<NodePoint>, String> {
     let click_point = click_point_js();
-    let actionability = actionability_js();
     let function = format!(
-        r#"async function() {{
+        r#"async function(jitter) {{
             {DOM_ACCESS_JS}
-            if (!get(this, 'isConnected')) return {{ connected: false }};
+            const generated = (get(this, 'tagName') || '').startsWith('::');
+            if (!get(this, 'isConnected') && !generated) return {{ connected: false }};
             const doc = get(this, 'ownerDocument') || document;
             const clickPoint = {click_point};
-            const point = await clickPoint(this, doc);
-            const notActionable = {actionability};
-            return {{ connected: true, x: point.x, y: point.y, reason: notActionable(this, point.inView) }};
+            const point = get(this, 'getBoundingClientRect') ? await clickPoint(this, doc) : {{ x: 0, y: 0, inView: false }};
+            const resolvePoint = {RESOLVE_CLICK_POINT_JS};
+            const topDoc = (point.view && point.view.document) || doc;
+            const out = resolvePoint(topDoc, this, point, jitter);
+            out.connected = true;
+            return out;
         }}"#,
     );
     let result = client
@@ -1070,6 +1190,7 @@ async fn node_click_point(
             Some(serde_json::json!({
                 "objectId": object_id,
                 "functionDeclaration": function,
+                "arguments": [{ "value": aim.jitter.map(|(u, v)| vec![u, v]) }],
                 "returnByValue": true,
                 "awaitPromise": true,
             })),
@@ -1084,16 +1205,24 @@ async fn node_click_point(
     {
         return Ok(None);
     }
-    if require_actionable {
+    if aim.require_actionable {
         if let Some(reason) = value.and_then(|v| v.get("reason")).and_then(|v| v.as_str()) {
             return Err(not_actionable_error(target, reason));
         }
     }
-    match (
-        value.and_then(|v| v.get("x")).and_then(|v| v.as_f64()),
-        value.and_then(|v| v.get("y")).and_then(|v| v.as_f64()),
-    ) {
-        (Some(x), Some(y)) => Ok(Some(ClickPoint { x, y })),
+    let number = |key: &str| value.and_then(|v| v.get(key)).and_then(|v| v.as_f64());
+    match (number("x"), number("y")) {
+        (Some(x), Some(y)) => {
+            let centre = ClickPoint {
+                x: number("cx").unwrap_or(x),
+                y: number("cy").unwrap_or(y),
+            };
+            Ok(Some(NodePoint {
+                centre,
+                nudge: (x - centre.x, y - centre.y),
+                size: number("size").unwrap_or(0.0),
+            }))
+        }
         _ => Err(format!("Element not found: {}", target)),
     }
 }
@@ -1103,6 +1232,19 @@ async fn node_click_point(
 pub(crate) struct PlacedClickPoint {
     pub point: ClickPoint,
     pub through_label: bool,
+    /// The element's smaller dimension (the width term for Fitts' law), or 0
+    /// for a press through a label.
+    pub size: f64,
+}
+
+impl PlacedClickPoint {
+    fn resolved(&self) -> ResolvedPoint {
+        ResolvedPoint {
+            x: self.point.x,
+            y: self.point.y,
+            size: self.size,
+        }
+    }
 }
 
 /// The press point for a resolved node, placed in `session_id`'s viewport.
@@ -1118,9 +1260,10 @@ async fn placed_node_click_point(
     backend_node_id: i64,
     object_id: &str,
     target: &str,
-    require_actionable: bool,
+    aim: Aim,
     relation: Relation,
 ) -> Result<Option<PlacedClickPoint>, String> {
+    let require_actionable = aim.require_actionable;
     let relation = match relation {
         Relation::Element
             if require_actionable
@@ -1130,36 +1273,38 @@ async fn placed_node_click_point(
         }
         relation => relation,
     };
-    let mut point =
-        match node_click_point(client, session_id, object_id, target, require_actionable).await {
-            Ok(Some(point)) => point,
-            Ok(None) => return Ok(None),
-            Err(error) if require_actionable => {
-                return label_geometry_point(
-                    client,
-                    session_id,
-                    frame_id,
-                    backend_node_id,
-                    object_id,
-                    target,
-                    error,
-                )
-                .await
-                .map(|point| {
-                    Some(PlacedClickPoint {
-                        point,
-                        through_label: true,
-                    })
-                });
-            }
-            Err(error) => return Err(error),
-        };
-    match place_with_relation(
+    let node = match node_click_point(client, session_id, object_id, target, aim).await {
+        Ok(Some(node)) => node,
+        Ok(None) => return Ok(None),
+        Err(error) if require_actionable => {
+            return label_geometry_point(
+                client,
+                session_id,
+                frame_id,
+                backend_node_id,
+                object_id,
+                target,
+                error,
+            )
+            .await
+            .map(|point| {
+                Some(PlacedClickPoint {
+                    point,
+                    through_label: true,
+                    size: 0.0,
+                })
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let mut point = node.centre;
+    match place_with_relation_nudged(
         client,
         session_id,
         frame_id,
         backend_node_id,
         &mut point,
+        node.nudge,
         target,
         relation,
     )
@@ -1168,6 +1313,7 @@ async fn placed_node_click_point(
         Ok(through_label) => Ok(Some(PlacedClickPoint {
             point,
             through_label,
+            size: node.size,
         })),
         Err(error) if require_actionable => label_geometry_point(
             client,
@@ -1183,6 +1329,7 @@ async fn placed_node_click_point(
             Some(PlacedClickPoint {
                 point,
                 through_label: true,
+                size: 0.0,
             })
         }),
         Err(error) => Err(error),
@@ -1665,6 +1812,16 @@ pub(super) fn extract_ax_string(value: &Option<AXValue>) -> String {
     }
 }
 
+/// A JS expression that finds `selector` in the top document, when no frame
+/// is selected and the target is not a snapshot ref. Lets a caller combine the
+/// lookup with its own script in a single round trip.
+pub(super) fn top_document_lookup_expression(selector: &str) -> Option<String> {
+    if parse_ref(selector).is_some() || active_frame().is_some() {
+        return None;
+    }
+    Some(build_find_element_js(selector))
+}
+
 /// The needle of a `text=` selector, or `None` when the selector is not one or
 /// the needle is empty or only whitespace: those match nothing.
 pub(crate) fn text_selector_needle(selector: &str) -> Option<&str> {
@@ -1923,6 +2080,9 @@ const CLICK_POINT_BODY: &str = r#"
         return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: r.width > 0 || r.height > 0 };
     };
     const settle = async (m) => {
+        // A hidden tab renders no frames and throttles timers to about a
+        // second, so waiting there only delays the press.
+        if (doc.visibilityState === 'hidden') return m;
         for (let i = 0; i < 5; i++) {
             await new Promise((resolve) => {
                 requestAnimationFrame(() => requestAnimationFrame(resolve));
@@ -1993,24 +2153,309 @@ pub(crate) fn actionability_js() -> String {
     .concat()
 }
 
-/// Measures a resolved node by handle: its click point, why it cannot be
-/// pressed, and what covers it. It never re-runs a selector, so the node
-/// measured is the node that was resolved.
+/// JS source for `resolvePoint(topDoc, el, point, jitter)`, which decides where
+/// a click on `el` should land. `point` is what `click_point_js` measured after
+/// scrolling the element in: its centre in the coordinates of `topDoc`'s
+/// viewport, and whether that centre is inside every viewport on the way up.
+///
+/// A hit test "reaches" the element when it lands on the element or a
+/// descendant (crossing open shadow roots and same-origin iframes, mapped
+/// through each frame's content box and scale), on a label/control partner, on
+/// the host of a closed shadow root that holds the element, on the element that
+/// generated a pseudo-element target, or on an ancestor when the element opted
+/// out of pointer events.
+///
+/// If the centre does not reach, a grid over the element's visible area (its
+/// box clipped by overflow ancestors, frames, and the viewport) is hit-tested,
+/// nearest to the centre first. The result is `{x, y, cx, cy, size}`, where
+/// `cx, cy` is the centre the point was chosen against, or carries `blocker`
+/// (what covers the centre) or `reason` when nothing reaches. Engines missing
+/// a hit-test API fail open.
+const RESOLVE_CLICK_POINT_JS: &str = r#"(topDoc, el, point, jitter) => {
+    const x0 = point.x, y0 = point.y;
+    const up = (n) => n.assignedSlot || n.parentNode || n.host || null;
+    const frameBox = (fe) => {
+        const r = fe.getBoundingClientRect();
+        const ownerWin = fe.ownerDocument.defaultView;
+        const style = ownerWin ? ownerWin.getComputedStyle(fe) : null;
+        const scaleX = fe.offsetWidth > 0 ? r.width / fe.offsetWidth : 1;
+        const scaleY = fe.offsetHeight > 0 ? r.height / fe.offsetHeight : 1;
+        const borderLeft = style ? (parseFloat(style.borderLeftWidth) || 0) : fe.clientLeft;
+        const borderTop = style ? (parseFloat(style.borderTopWidth) || 0) : fe.clientTop;
+        const padLeft = style ? (parseFloat(style.paddingLeft) || 0) : 0;
+        const padTop = style ? (parseFloat(style.paddingTop) || 0) : 0;
+        const padRight = style ? (parseFloat(style.paddingRight) || 0) : 0;
+        const padBottom = style ? (parseFloat(style.paddingBottom) || 0) : 0;
+        const contentWidth = Math.max(0, fe.clientWidth - padLeft - padRight);
+        const contentHeight = Math.max(0, fe.clientHeight - padTop - padBottom);
+        const width = contentWidth * scaleX, height = contentHeight * scaleY;
+        const child = fe.contentDocument && fe.contentDocument.defaultView;
+        const vw = (child && child.innerWidth) || contentWidth;
+        const vh = (child && child.innerHeight) || contentHeight;
+        return {
+            left: r.x + (borderLeft + padLeft) * scaleX,
+            top: r.y + (borderTop + padTop) * scaleY,
+            width: width,
+            height: height,
+            sx: width > 0 ? vw / width : 1,
+            sy: height > 0 ? vh / height : 1,
+        };
+    };
+    const hitAt = (doc, x, y) => {
+        let d = doc, lx = x, ly = y;
+        let hit = d.elementFromPoint(lx, ly);
+        for (let depth = 0; hit && depth < 32; depth++) {
+            if ((hit.tagName === 'IFRAME' || hit.tagName === 'FRAME') && hit !== el && hit.contentDocument) {
+                const b = frameBox(hit);
+                if (b.width <= 0 || b.height <= 0 || lx < b.left || lx >= b.left + b.width || ly < b.top || ly >= b.top + b.height) break;
+                lx = (lx - b.left) * b.sx;
+                ly = (ly - b.top) * b.sy;
+                d = hit.contentDocument;
+                hit = d.elementFromPoint(lx, ly);
+                continue;
+            }
+            if (hit.shadowRoot && hit !== el) {
+                const inner = hit.shadowRoot.elementFromPoint(lx, ly);
+                if (inner && inner !== hit) { hit = inner; continue; }
+            }
+            break;
+        }
+        return hit;
+    };
+    const within = (outer, inner) => {
+        for (let n = inner; n; n = up(n)) { if (n === outer) return true; }
+        return false;
+    };
+    const pointerEventsOff = () => {
+        try { return el.ownerDocument.defaultView.getComputedStyle(el).pointerEvents === 'none'; }
+        catch (e) { return false; }
+    };
+    const origin = (el.tagName || '').startsWith('::') ? el.parentElement : null;
+    const interactiveSel = 'button, a[href], area[href], input, select, textarea, summary, details, iframe, embed, object, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"]';
+    const isInteractive = (n) => !!n && ((n.matches && n.matches(interactiveSel)) || typeof n.onclick === 'function');
+    const reaches = (hit) => {
+        if (!hit) return false;
+        if (within(el, hit)) return true;
+        if (origin && hit === origin) return true;
+        // A label activates its control only when the hit is not another
+        // control inside that label.
+        const hitLabel = hit.closest ? hit.closest('label') : null;
+        let controlInLabel = false;
+        for (let n = hit; hitLabel && n && n !== hitLabel; n = up(n)) {
+            if (isInteractive(n)) { controlInLabel = true; break; }
+        }
+        if (!controlInLabel && hitLabel && (hitLabel.control === el || hitLabel.contains(el))) return true;
+        const elLabel = el.closest ? el.closest('label') : null;
+        if (!controlInLabel && elLabel && elLabel.contains(hit)) return true;
+        let root = el.getRootNode ? el.getRootNode() : null;
+        while (root && root.host) {
+            if (root.host === hit) return true;
+            root = root.host.getRootNode ? root.host.getRootNode() : null;
+        }
+        return within(hit, el) && pointerEventsOff();
+    };
+    const describe = (hit) => {
+        let desc = hit.tagName.toLowerCase();
+        if (hit.id) desc += '#' + hit.id;
+        else if (typeof hit.className === 'string' && hit.className.trim())
+            desc += '.' + hit.className.trim().split(/\s+/).slice(0, 2).join('.');
+        if (!hit.id && hit.closest) {
+            const anchored = hit.closest('[id]');
+            if (anchored && anchored !== hit)
+                desc += ' inside ' + anchored.tagName.toLowerCase() + '#' + anchored.id;
+        }
+        return desc;
+    };
+    const clipToAncestors = (node, area) => {
+        const view = node.ownerDocument.defaultView;
+        let escape = view.getComputedStyle(node).position;
+        for (let n = up(node); n; n = up(n)) {
+            if (n.nodeType !== 1 || n === n.ownerDocument.documentElement || n === n.ownerDocument.body) continue;
+            const cs = view.getComputedStyle(n);
+            const contains = cs.transform !== 'none' || cs.perspective !== 'none' || cs.filter !== 'none' || (cs.contain || '').includes('paint');
+            if (escape === 'fixed' && !contains) continue;
+            if (escape === 'absolute' && cs.position === 'static' && !contains) continue;
+            if (cs.position !== 'static') escape = cs.position;
+            const r = n.getBoundingClientRect();
+            const left = r.left + n.clientLeft, top = r.top + n.clientTop;
+            if (cs.overflowX !== 'visible') {
+                area.left = Math.max(area.left, left);
+                area.right = Math.min(area.right, left + n.clientWidth);
+            }
+            if (cs.overflowY !== 'visible') {
+                area.top = Math.max(area.top, top);
+                area.bottom = Math.min(area.bottom, top + n.clientHeight);
+            }
+        }
+        return area;
+    };
+    const clampToViewport = (area, view) => {
+        area.left = Math.max(area.left, 0);
+        area.top = Math.max(area.top, 0);
+        area.right = Math.min(area.right, view.innerWidth);
+        area.bottom = Math.min(area.bottom, view.innerHeight);
+        return area;
+    };
+    let centre = { x: x0, y: y0 };
+    const searchVisiblePoint = () => {
+        const r = el.getBoundingClientRect();
+        let view = el.ownerDocument.defaultView;
+        let area = clampToViewport(clipToAncestors(el, { left: r.left, top: r.top, right: r.right, bottom: r.bottom }), view);
+        let c = { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        while (view.frameElement && view !== topDoc.defaultView) {
+            const frame = view.frameElement, b = frameBox(frame);
+            area = {
+                left: Math.max(b.left + area.left / b.sx, b.left),
+                top: Math.max(b.top + area.top / b.sy, b.top),
+                right: Math.min(b.left + area.right / b.sx, b.left + b.width),
+                bottom: Math.min(b.top + area.bottom / b.sy, b.top + b.height),
+            };
+            c = { x: b.left + c.x / b.sx, y: b.top + c.y / b.sy };
+            area = clipToAncestors(frame, area);
+            view = frame.ownerDocument.defaultView;
+            area = clampToViewport(area, view);
+        }
+        centre = c;
+        const w = area.right - area.left, h = area.bottom - area.top;
+        if (w < 1 || h < 1) return null;
+        const nx = Math.min(33, Math.max(3, Math.ceil(w / 4)));
+        const ny = Math.min(21, Math.max(3, Math.ceil(h / 4)));
+        const candidates = [];
+        for (let i = 0; i < nx; i++) {
+            for (let j = 0; j < ny; j++) {
+                const x = Math.round(area.left + (i + 0.5) * w / nx);
+                const y = Math.round(area.top + (j + 0.5) * h / ny);
+                candidates.push([(x - c.x) ** 2 + (y - c.y) ** 2, x, y]);
+            }
+        }
+        candidates.sort((a, b) => a[0] - b[0]);
+        for (const p of candidates) {
+            if (reaches(hitAt(topDoc, p[1], p[2]))) return { x: p[1], y: p[2] };
+        }
+        return null;
+    };
+    const jittered = (px, py) => {
+        const span = (dx, dy) => {
+            let reach = 0;
+            for (let step = 3; step <= 60; step += 3) {
+                if (!reaches(hitAt(topDoc, px + dx * step, py + dy * step))) break;
+                reach = step;
+            }
+            return reach;
+        };
+        const u = jitter[0], v = jitter[1];
+        const x = Math.round(px + u * (u < 0 ? span(-1, 0) : span(1, 0)) * 0.4);
+        const y = Math.round(py + v * (v < 0 ? span(0, -1) : span(0, 1)) * 0.4);
+        return reaches(hitAt(topDoc, x, y)) ? { x, y } : { x: px, y: py };
+    };
+    const out = { x: x0, y: y0, cx: x0, cy: y0, size: 0 };
+    try {
+        if (!get(el, 'getBoundingClientRect')) {
+            out.reason = 'a CSS-generated part the browser reports no position for (scroll its target into view instead)';
+            return out;
+        }
+        const view = get(get(el, 'ownerDocument'), 'defaultView');
+        const rect = call(el, 'getBoundingClientRect');
+        out.size = Math.min(rect.width, rect.height);
+        const hidden = (rect.width <= 0 && rect.height <= 0)
+            || ['hidden', 'collapse'].includes(view.getComputedStyle(el).visibility);
+        if (hidden) out.reason = 'not visible';
+        else if (get(el, 'disabled') || call(el, 'matches', ':disabled')) out.reason = 'disabled';
+        if (!out.reason && el.checkVisibility && !el.checkVisibility()) {
+            const closed = el.closest('details:not([open])');
+            const summary = closed ? closed.querySelector(':scope > summary') : null;
+            if (closed && !(summary && summary.contains(el))) {
+                const label = summary ? summary.textContent.trim().slice(0, 40) : '';
+                out.reason = 'inside a collapsed <details>' + (label ? ' (click its summary "' + label + '" first)' : '');
+            } else if (el.closest('[hidden="until-found"]')) {
+                out.reason = 'hidden until found (reveal its hidden="until-found" section first)';
+            } else {
+                out.reason = 'not rendered';
+            }
+        }
+        const noBox = rect.width <= 0 || rect.height <= 0;
+        let centreHit = hitAt(topDoc, x0, y0);
+        let landed = noBox
+            ? point.inView && (!centreHit || reaches(centreHit) || within(centreHit, el))
+            : reaches(centreHit);
+        if (!landed && !noBox && !out.reason) {
+            const found = searchVisiblePoint();
+            out.cx = centre.x;
+            out.cy = centre.y;
+            if (found) {
+                out.x = found.x;
+                out.y = found.y;
+                landed = true;
+            } else {
+                centreHit = hitAt(topDoc, centre.x, centre.y);
+            }
+        }
+        if (landed) {
+            if (jitter && !noBox) {
+                const landing = jittered(out.x, out.y);
+                out.x = landing.x;
+                out.y = landing.y;
+            }
+        } else if (!out.reason && topDoc.activeViewTransition) {
+            out.reason = 'under a page transition that is still running (retry once it finishes)';
+        } else if (!out.reason && !point.inView) {
+            out.reason = 'outside the viewport';
+        } else if (centreHit) {
+            out.blocker = describe(centreHit);
+        }
+    } catch (e) {}
+    return out;
+}"#;
+
+/// Measures a resolved node by handle: where a press should land, why it
+/// cannot be pressed, and what covers it (see [`RESOLVE_CLICK_POINT_JS`]). It
+/// never re-runs a selector, so the node measured is the node that was
+/// resolved. The function's argument is the human landing offset, or null.
 fn measure_click_point_js() -> String {
-    let blocker = blocker_at_js();
     let click_point = click_point_js();
-    let actionability = actionability_js();
     format!(
-        r#"async function() {{
+        r#"async function(jitter) {{
             const el = this;
+            {DOM_ACCESS_JS}
             const clickPoint = {click_point};
-            const point = await clickPoint(el, document);
-            const blockerAt = {blocker};
-            const notActionable = {actionability};
+            const point = get(el, 'getBoundingClientRect') ? await clickPoint(el, document) : {{ x: 0, y: 0, inView: false }};
+            const resolvePoint = {RESOLVE_CLICK_POINT_JS};
             const topDoc = (point.view && point.view.document) || document;
-            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
+            return resolvePoint(topDoc, el, point, jitter);
         }}"#
     )
+}
+
+/// A click point returned by [`RESOLVE_CLICK_POINT_JS`].
+#[derive(Debug, Clone, PartialEq)]
+struct ResolvedPoint {
+    x: f64,
+    y: f64,
+    size: f64,
+}
+
+/// Turn a resolver result into a point or the error that explains why no
+/// point reaches the element. `Ok(None)` means the resolver found no element.
+fn parse_resolved_point(
+    value: &Value,
+    target: &str,
+    require_actionable: bool,
+) -> Result<Option<ResolvedPoint>, String> {
+    if require_actionable {
+        if let Some(reason) = value.get("reason").and_then(|v| v.as_str()) {
+            return Err(not_actionable_error(target, reason));
+        }
+    }
+    if let Some(blocker) = value.get("blocker").and_then(|v| v.as_str()) {
+        return Err(intercepted_error(target, blocker));
+    }
+    let x = value.get("x").and_then(|v| v.as_f64());
+    let y = value.get("y").and_then(|v| v.as_f64());
+    let size = value.get("size").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    Ok(match (x, y) {
+        (Some(x), Some(y)) => Some(ResolvedPoint { x, y, size }),
+        _ => None,
+    })
 }
 
 async fn resolve_by_selector(
@@ -2018,7 +2463,8 @@ async fn resolve_by_selector(
     session_id: &str,
     selector: &str,
     require_actionable: bool,
-) -> Result<(f64, f64), String> {
+    jitter: Option<(f64, f64)>,
+) -> Result<ResolvedPoint, String> {
     // Resolve the selector once. Measurement scrolls the page, so re-running it
     // afterwards could name a different node; this handle is measured and, for a
     // hidden control, is the only node its label press may reach.
@@ -2060,12 +2506,15 @@ async fn resolve_by_selector(
                 backend_node_id,
                 &object_id,
                 selector,
-                require_actionable,
+                Aim {
+                    require_actionable,
+                    jitter,
+                },
                 Relation::FormControl,
             )
             .await?
             .ok_or_else(|| format!("Element not found: {}", selector))?;
-            return Ok((placed.point.x, placed.point.y));
+            return Ok(placed.resolved());
         }
         let measured = client
             .send_command(
@@ -2073,6 +2522,7 @@ async fn resolve_by_selector(
                 Some(serde_json::json!({
                     "objectId": object_id,
                     "functionDeclaration": measure_click_point_js(),
+                    "arguments": [{ "value": jitter.map(|(u, v)| vec![u, v]) }],
                     "returnByValue": true,
                     "awaitPromise": true,
                 })),
@@ -2083,21 +2533,8 @@ async fn resolve_by_selector(
             .pointer("/result/value")
             .cloned()
             .unwrap_or(Value::Null);
-        if require_actionable {
-            if let Some(reason) = val.get("reason").and_then(|v| v.as_str()) {
-                return Err(not_actionable_error(selector, reason));
-            }
-        }
-        if let Some(blocker) = val.get("blocker").and_then(|v| v.as_str()) {
-            return Err(intercepted_error(selector, blocker));
-        }
-        let x = val.get("x").and_then(|v| v.as_f64());
-        let y = val.get("y").and_then(|v| v.as_f64());
-
-        match (x, y) {
-            (Some(x), Some(y)) => Ok((x, y)),
-            _ => Err(format!("Element not found: {}", selector)),
-        }
+        parse_resolved_point(&val, selector, require_actionable)?
+            .ok_or_else(|| format!("Element not found: {}", selector))
     }
     .await;
 
@@ -2113,7 +2550,7 @@ async fn resolve_by_selector(
 
 pub(crate) fn intercepted_error(target: &str, blocker: &str) -> String {
     format!(
-        "Element '{}' is covered by <{}> at its click point, so the input would land on that element instead. Dismiss or interact with the covering element first (it is often a dialog, banner, or sticky header).",
+        "Element '{}' is covered by <{}> at every visible point, so the input would land on that element instead. Dismiss or interact with the covering element first (it is often a dialog, banner, or sticky header).",
         target, blocker
     )
 }
@@ -2263,6 +2700,43 @@ pub(crate) const ELEMENT_CHECKED_JS: &str = r#"function() {
                     return false;
                 }"#;
 
+pub async fn is_element_checked(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &RefMap,
+    selector_or_ref: &str,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<bool, String> {
+    let (object_id, effective_session_id) = resolve_element_object_id(
+        client,
+        session_id,
+        ref_map,
+        selector_or_ref,
+        iframe_sessions,
+    )
+    .await?;
+
+    let result: EvaluateResult = client
+        .send_command_typed(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: ELEMENT_CHECKED_JS.to_string(),
+                object_id: Some(object_id),
+                arguments: None,
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(&effective_session_id),
+        )
+        .await?;
+
+    Ok(result
+        .result
+        .value
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false))
+}
+
 pub(crate) fn target_frame_id(ref_map: &RefMap, selector_or_ref: &str) -> Option<String> {
     if let Some(ref_id) = parse_ref(selector_or_ref) {
         ref_map.get(&ref_id).and_then(|e| e.frame_id.clone())
@@ -2291,7 +2765,10 @@ pub(crate) async fn place_object_click_point(
         backend_node_id,
         object_id,
         target,
-        true,
+        Aim {
+            require_actionable: true,
+            jitter: None,
+        },
         Relation::FormControl,
     )
     .await?
@@ -2538,6 +3015,44 @@ mod tests {
         map.add(ref_id.to_string(), Some(42), "button", "Go", None);
         map.bind_recorded_document(ref_id, page, None);
         map.remember_durable_ref(page, None, 42, ref_id);
+    }
+
+    #[test]
+    fn resolved_point_refuses_a_covered_target_and_keeps_the_message() {
+        let error = parse_resolved_point(
+            &serde_json::json!({ "x": 1.0, "y": 2.0, "blocker": "div#cover2" }),
+            "#b",
+            true,
+        )
+        .unwrap_err();
+        assert!(error.contains("covered by <div#cover2>"), "{error}");
+        assert!(error.contains("Dismiss or interact"), "{error}");
+    }
+
+    #[test]
+    fn resolved_point_reports_reason_before_blocker_when_strict() {
+        let value = serde_json::json!({ "x": 1.0, "y": 2.0, "reason": "disabled", "blocker": "x" });
+        let error = parse_resolved_point(&value, "#b", true).unwrap_err();
+        assert!(error.contains("disabled"), "{error}");
+        let lenient = parse_resolved_point(&value, "#b", false).unwrap_err();
+        assert!(lenient.contains("covered by"), "{lenient}");
+    }
+
+    #[test]
+    fn resolved_point_returns_the_chosen_point() {
+        let value = serde_json::json!({ "x": 12.0, "y": 34.0, "size": 8.0 });
+        assert_eq!(
+            parse_resolved_point(&value, "#b", true).unwrap(),
+            Some(ResolvedPoint {
+                x: 12.0,
+                y: 34.0,
+                size: 8.0
+            })
+        );
+        assert_eq!(
+            parse_resolved_point(&Value::Null, "#b", true).unwrap(),
+            None
+        );
     }
 
     #[test]

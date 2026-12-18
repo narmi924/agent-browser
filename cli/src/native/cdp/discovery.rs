@@ -149,31 +149,12 @@ async fn discover(
     trust: &crate::tls::TrustOptions,
     probe_fallback: bool,
 ) -> Result<String, String> {
-    // Primary: /json/version (standard path)
-    let version_err = match fetch_cdp_info(host, port, timeout, headers, secure, trust).await {
-        Ok(info) => {
-            if let Some(ws_url) = info.web_socket_debugger_url {
-                let pinned = rewrite_ws_host(&ws_url, host, port, secure)?;
-                return Ok(append_query(&pinned, query));
-            }
-            format!(
-                "No webSocketDebuggerUrl in /json/version at {}:{}",
-                host, port
-            )
-        }
-        Err(e) if is_terminal_error(&e) => return Err(e),
-        Err(e) => e,
-    };
-
-    // Fallback: /json/list (returns target list; look for the browser target)
-    let list_err = match fetch_cdp_list(host, port, timeout, headers, secure, trust).await {
-        Ok(ws_url) => {
-            let pinned = rewrite_ws_host(&ws_url, host, port, secure)?;
-            return Ok(append_query(&pinned, query));
-        }
-        Err(e) if is_terminal_error(&e) => return Err(e),
-        Err(e) => e,
-    };
+    let http_err =
+        match discover_http_endpoints(host, port, query, timeout, headers, secure, trust).await {
+            Ok(ws_url) => return Ok(ws_url),
+            Err(e) if is_terminal_error(&e) => return Err(e),
+            Err(e) => e,
+        };
 
     if !probe_fallback {
         let (_, scheme) = discovery_schemes(secure);
@@ -193,8 +174,68 @@ async fn discover(
         Ok(ws_url) => Ok(append_query(&ws_url, query)),
         Err(ws_err) if is_terminal_error(&ws_err) => Err(ws_err),
         Err(ws_err) => Err(format!(
-            "All CDP discovery methods failed for {}:{}: /json/version: {}; /json/list: {}; WebSocket: {}",
-            host, port, version_err, list_err, ws_err
+            "All CDP discovery methods failed for {}:{}: {}; WebSocket: {}",
+            host, port, http_err, ws_err
+        )),
+    }
+}
+
+/// Discover a CDP WebSocket URL using only HTTP endpoints. Unlike
+/// [`discover_cdp_url`] this never opens a WebSocket, so it cannot trigger
+/// Chrome's remote-debugging permission prompt.
+pub async fn discover_cdp_http_endpoints(
+    host: &str,
+    port: u16,
+    query: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
+    discover_http_endpoints(
+        host,
+        port,
+        query,
+        timeout,
+        &[],
+        false,
+        &crate::tls::TrustOptions::default(),
+    )
+    .await
+}
+
+async fn discover_http_endpoints(
+    host: &str,
+    port: u16,
+    query: Option<&str>,
+    timeout: Duration,
+    headers: &[(String, String)],
+    secure: bool,
+    trust: &crate::tls::TrustOptions,
+) -> Result<String, String> {
+    // Primary: /json/version (standard path)
+    let version_err = match fetch_cdp_info(host, port, timeout, headers, secure, trust).await {
+        Ok(info) => {
+            if let Some(ws_url) = info.web_socket_debugger_url {
+                let pinned = rewrite_ws_host(&ws_url, host, port, secure)?;
+                return Ok(append_query(&pinned, query));
+            }
+            format!(
+                "No webSocketDebuggerUrl in /json/version at {}:{}",
+                host, port
+            )
+        }
+        Err(e) if is_terminal_error(&e) => return Err(e),
+        Err(e) => e,
+    };
+
+    // Fallback: /json/list (returns target list; look for the browser target)
+    match fetch_cdp_list(host, port, timeout, headers, secure, trust).await {
+        Ok(ws_url) => {
+            let pinned = rewrite_ws_host(&ws_url, host, port, secure)?;
+            Ok(append_query(&pinned, query))
+        }
+        Err(e) if is_terminal_error(&e) => Err(e),
+        Err(list_err) => Err(format!(
+            "/json/version: {}; /json/list: {}",
+            version_err, list_err
         )),
     }
 }

@@ -130,14 +130,24 @@ Use `read` for documentation and other text pages. A read with a URL fetches ove
 agent-browser click @e1                   # click
 agent-browser click @e1 --new-tab         # open a link in a new tab
 agent-browser fill @e2 "hello"            # clear, then type
+agent-browser fill @e5 "1998-03-15"       # date, time, color, range and select fields take the value directly
 agent-browser type @e2 " world"           # type without clearing
 agent-browser press Enter                 # key at current focus (Control+a for combos)
 agent-browser select @e4 "option-value"   # by value or visible label
 agent-browser check @e3                   # also: uncheck, hover, focus, dblclick
 agent-browser upload @e5 file.pdf         # upload file(s)
 agent-browser scroll down 500             # page scroll; scrollintoview @e1 for one element
+agent-browser click @e1 --human           # human-paced approach (--human careful, --seed <n>)
+agent-browser type @e2 "abc" --keys       # real key events for each key-producible character
+agent-browser type @e2 "你好 abc" --human  # human-paced typing with corrected typos
 agent-browser drag @e1 @e2                # drag and drop
 ```
+
+Every mutating command's JSON has `data.receipt`: `verified` (true, false, or null), `checks` (what was compared), and `effects` (`url_changed`, `new_tab`, `dialog_opened`, `dom_changed`, `target_removed`). Read `verified: false` as "the page did not confirm this"; do not assume success. Password, card, and one-time-code values are never echoed.
+
+Unnamed form controls in `snapshot -i` show the nearest visible text before them, for example `textbox [near="邮箱：", ref=e4]`. Fields with no associated label can be used directly with `find near` or `find label`.
+
+If the centre of a target is covered or clipped, `click` scrolls it into view and clicks the visible point nearest the centre. A target with no reachable point is refused with the covering element named. Clicks work in background tabs without bringing them to the front.
 
 When you don't have a ref, use a semantic locator, and a CSS selector as a last resort:
 
@@ -145,6 +155,7 @@ When you don't have a ref, use a semantic locator, and a CSS selector as a last 
 agent-browser find role button click --name "Submit"
 agent-browser find text "Sign In" click
 agent-browser find label "Email" fill "user@test.com"
+agent-browser find near "邮箱" fill "user@test.com"     # field beside plain text with no real label
 agent-browser click "#submit"
 ```
 
@@ -244,6 +255,8 @@ agent-browser --session b open https://app.example.com
 ```
 
 When several sessions share one Chrome over `--cdp <port>`, add `--pin-tab` so each session keeps its own tab.
+
+`--auto-connect` keeps the same safety on the user's own browser: it never navigates the tab they are looking at. Use `tab claim --url <url> [--title <text>]` to bind the session to one tab the user already has open (it fails closed unless exactly one tab matches), or `--adopt-tab` to take over the tab they are looking at.
 
 ### Iframes and dialogs
 

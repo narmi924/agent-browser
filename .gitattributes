@@ -1,2 +1,3 @@
 packages/@agent-browser/sandbox/mcp-tools.json text eol=lf
+docs/public/schema.json text eol=lf
 cli/src/native/test_fixtures/*.report.md text eol=lf

@@ -600,6 +600,9 @@ const ELEMENT_RELATION_BODY_JS: &str = r#"
     const receiver = receiverOf(other);
     if (!receiver) return '';
     if (receiver === this) return 'self';
+    // A CSS-generated part such as ::scroll-button hit-tests as the element
+    // that generates it.
+    if ((this.tagName || '').startsWith('::') && receiver === this.parentElement) return 'self';
     const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
     for (let n = receiver; n; n = up(n)) { if (n === this) return 'self'; }
     const receiverLabel = receiver.closest ? receiver.closest('label') : null;
@@ -759,9 +762,152 @@ fn child_frames(node: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
+/// Same placement as [`place_with_relation`], but first tries the point page
+/// script chose, `nudge` away from the element's centre (a visible part of a
+/// covered element, or a human landing offset). That point is pressed only
+/// when the browser confirms it reaches the element; otherwise the centre is
+/// placed and checked as usual.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn place_with_relation_nudged(
+    client: &CdpClient,
+    dispatch_session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    measured: &mut ClickPoint,
+    nudge: (f64, f64),
+    target: &str,
+    relation: Relation,
+) -> Result<bool, String> {
+    if nudge.0.abs() >= 0.5 || nudge.1.abs() >= 0.5 {
+        if let Some((point, through_label)) = nudged_press(
+            client,
+            dispatch_session,
+            frame_id,
+            backend_node_id,
+            *measured,
+            nudge,
+            target,
+            relation,
+        )
+        .await
+        {
+            *measured = point;
+            return Ok(through_label);
+        }
+    }
+    place_with_relation(
+        client,
+        dispatch_session,
+        frame_id,
+        backend_node_id,
+        measured,
+        target,
+        relation,
+    )
+    .await
+}
+
+/// The nudged press point and whether it lands on a label, when the browser
+/// would deliver a press there to the element. The nudge is measured from the
+/// centre of the box around every content quad, which is the centre page
+/// script measures; an element in the session's root frame with no box keeps
+/// its page-script centre.
+#[allow(clippy::too_many_arguments)]
+async fn nudged_press(
+    client: &CdpClient,
+    session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    measured: ClickPoint,
+    nudge: (f64, f64),
+    target: &str,
+    relation: Relation,
+) -> Option<(ClickPoint, bool)> {
+    let tree = frame_tree(client, session).await.ok()?;
+    let root_frame = root_frame_id(&tree)?.to_string();
+    let ref_frame = frame_id.unwrap_or(&root_frame);
+    let anchor = match content_quads(client, session, backend_node_id).await.ok()? {
+        Some(quads) if !quads.is_empty() => bounds_center(&quads)?,
+        _ if ref_frame == root_frame => measured,
+        _ => return None,
+    };
+    let point = whole_pixels(ClickPoint {
+        x: anchor.x + nudge.0,
+        y: anchor.y + nudge.1,
+    });
+    let (origin_x, origin_y) = viewport_origin(client, session).await.ok()?;
+    let receiver = hit_test(client, session, point, origin_x, origin_y, target)
+        .await
+        .ok()?;
+    let through_label = confirm_receiver(
+        client,
+        session,
+        &tree,
+        ref_frame,
+        &receiver,
+        point,
+        backend_node_id,
+        target,
+        relation,
+    )
+    .await
+    .ok()?;
+    Some((point, through_label))
+}
+
+/// The element's content quads, in CSS pixels of `session`'s root viewport.
+async fn content_quads(
+    client: &CdpClient,
+    session: &str,
+    backend_node_id: i64,
+) -> Result<Option<Vec<[f64; 8]>>, String> {
+    let response = client
+        .send_command(
+            "DOM.getContentQuads",
+            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
+            Some(session),
+        )
+        .await
+        .map_err(|error| format!("Cannot read where the element sits in the page: {}", error))?;
+    Ok(response
+        .get("quads")
+        .and_then(Value::as_array)
+        .map(|quads| quads.iter().filter_map(quad).collect()))
+}
+
+/// Center of the box that bounds every quad.
+fn bounds_center(quads: &[[f64; 8]]) -> Option<ClickPoint> {
+    let mut corners = quads
+        .iter()
+        .flat_map(|quad| (0..4).map(move |corner| (quad[corner * 2], quad[corner * 2 + 1])));
+    let (x, y) = corners.next()?;
+    let (mut left, mut top, mut right, mut bottom) = (x, y, x, y);
+    for (x, y) in corners {
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x);
+        bottom = bottom.max(y);
+    }
+    Some(ClickPoint {
+        x: (left + right) / 2.0,
+        y: (top + bottom) / 2.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bounds_center_spans_every_line_box() {
+        let short = [0.0, 0.0, 20.0, 0.0, 20.0, 10.0, 0.0, 10.0];
+        let long = [0.0, 10.0, 200.0, 10.0, 200.0, 20.0, 0.0, 20.0];
+        close(
+            bounds_center(&[short, long]).unwrap(),
+            ClickPoint { x: 100.0, y: 10.0 },
+        );
+        assert_eq!(bounds_center(&[]), None);
+    }
 
     fn close(actual: ClickPoint, expected: ClickPoint) {
         assert!(

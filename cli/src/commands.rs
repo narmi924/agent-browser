@@ -436,6 +436,8 @@ fn operands_after(cmd: &str, rest: &[&str]) -> Option<usize> {
     match cmd {
         "select" | "upload" | "press" | "key" | "keydown" | "keyup" | "removeinitscript"
         | "confirm" | "deny" => Some(0),
+        // `keyboard type` reads `--` itself, after its `--human` and `--seed` options.
+        "keyboard" if rest.first() == Some(&"type") => None,
         "keyboard" | "set" | "clipboard" | "auth" | "webmcp" | "plugin" | "plugins" | "dialog" => {
             Some(1)
         }
@@ -666,6 +668,17 @@ impl<'a> ArgScanner<'a> {
     fn reject_globals_before_local(mut self) -> Self {
         self.batch_check = BatchCheck::BeforeLocal;
         self
+    }
+
+    /// Consumes the next argument when it is one of `choices`, so a flag can
+    /// take an optional value. Arguments after `--` are never consumed.
+    fn next_if_choice(&mut self, choices: &[&str]) -> Option<&'a str> {
+        let next = self.args.get(self.index).copied()?;
+        if matches!(self.state, ArgState::Options) && choices.contains(&next) {
+            self.index += 1;
+            return Some(next);
+        }
+        None
     }
 
     fn next(&mut self) -> Result<Option<ScannedArg<'a>>, ParseError> {
@@ -965,14 +978,16 @@ fn parse_command_inner(
             Ok(json!({ "id": id, "action": "fill", "selector": sel, "value": text.join(" ") }))
         }
         "type" => {
+            let (rest, human) = extract_human_args(&rest, TYPE_USAGE)?;
             let sel = rest.first().ok_or_else(|| ParseError::MissingArguments {
                 context: "type".to_string(),
-                usage: "type <selector> <text> [--clear] [--delay <ms>]",
+                usage: TYPE_USAGE,
             })?;
             // The daemon has always supported clear/delay, but the CLI used
             // to join every remaining arg into the text, so `--clear` was
             // literally typed into the field with a success response.
             let mut clear = false;
+            let mut keys = false;
             let mut delay: Option<u64> = None;
             let mut text_parts: Vec<&str> = Vec::new();
             let mut i = 1;
@@ -983,6 +998,7 @@ fn parse_command_inner(
                         break;
                     }
                     "--clear" => clear = true,
+                    "--keys" => keys = true,
                     "--delay" => {
                         // Error rather than silently drop a malformed value;
                         // a dropped flag would type its argument into the field.
@@ -990,11 +1006,11 @@ fn parse_command_inner(
                             .get(i + 1)
                             .ok_or_else(|| ParseError::MissingArguments {
                                 context: "type --delay".to_string(),
-                                usage: "type <selector> <text> [--clear] [--delay <ms>]",
+                                usage: TYPE_USAGE,
                             })?;
                         delay = Some(raw.parse::<u64>().map_err(|_| ParseError::InvalidValue {
                             message: format!("--delay expects a number in ms, got '{}'", raw),
-                            usage: "type <selector> <text> [--clear] [--delay <ms>]",
+                            usage: TYPE_USAGE,
                         })?);
                         i += 1;
                     }
@@ -1006,12 +1022,69 @@ fn parse_command_inner(
             if clear {
                 cmd["clear"] = json!(true);
             }
+            if keys {
+                cmd["keys"] = json!(true);
+            }
             if let Some(ms) = delay {
+                if human.requested {
+                    return Err(ParseError::InvalidValue {
+                        message: "--delay cannot be combined with --human; the human model sets the timing".to_string(),
+                        usage: TYPE_USAGE,
+                    });
+                }
                 cmd["delay"] = json!(ms);
             }
+            human.apply(&mut cmd);
             Ok(cmd)
         }
-        "hover" => parse_selector_command(&rest, &id, "hover", "hover <selector>", batch_item),
+        "hover" => {
+            const FLAGS: &[FlagSpec] = &[
+                FlagSpec {
+                    name: "--human",
+                    aliases: &[],
+                    takes_value: false,
+                },
+                FlagSpec {
+                    name: "--seed",
+                    aliases: &[],
+                    takes_value: true,
+                },
+            ];
+            let mut human = HumanArgs::default();
+            let mut selector = None;
+            let mut scanner = ArgScanner::new(
+                &rest,
+                FLAGS,
+                "hover",
+                HOVER_USAGE,
+                batch_item,
+                DashPolicy::Reject,
+            );
+            while let Some(arg) = scanner.next()? {
+                match arg {
+                    ScannedArg::BoolFlag("--human") => {
+                        human.request(scanner.next_if_choice(HUMAN_PROFILES));
+                    }
+                    ScannedArg::ValueFlag {
+                        name: "--seed",
+                        value,
+                    } => human.set_seed(value, HOVER_USAGE)?,
+                    ScannedArg::Data(value) => {
+                        selector.get_or_insert(value);
+                    }
+                    ScannedArg::BoolFlag(name) | ScannedArg::ValueFlag { name, .. } => {
+                        unreachable!("hover flag {name} has no handler")
+                    }
+                }
+            }
+            let sel = selector.ok_or_else(|| ParseError::MissingArguments {
+                context: "hover".to_string(),
+                usage: HOVER_USAGE,
+            })?;
+            let mut cmd = json!({ "id": id, "action": "hover", "selector": sel });
+            human.apply(&mut cmd);
+            Ok(cmd)
+        }
         "focus" => parse_selector_command(&rest, &id, "focus", "focus <selector>", batch_item),
         "check" => parse_selector_command(&rest, &id, "check", "check <selector>", batch_item),
         "uncheck" => {
@@ -1081,19 +1154,37 @@ fn parse_command_inner(
             Ok(cmd)
         }
         "drag" => {
-            const USAGE: &str = "drag <source> <target> [--human]";
-            const FLAGS: &[FlagSpec] = &[FlagSpec {
-                name: "--human",
-                aliases: &[],
-                takes_value: false,
-            }];
-            let mut human = false;
+            const FLAGS: &[FlagSpec] = &[
+                FlagSpec {
+                    name: "--human",
+                    aliases: &[],
+                    takes_value: false,
+                },
+                FlagSpec {
+                    name: "--seed",
+                    aliases: &[],
+                    takes_value: true,
+                },
+            ];
+            let mut human = HumanArgs::default();
             let mut positionals = Vec::new();
-            let mut scanner =
-                ArgScanner::new(&rest, FLAGS, "drag", USAGE, batch_item, DashPolicy::Reject);
+            let mut scanner = ArgScanner::new(
+                &rest,
+                FLAGS,
+                "drag",
+                DRAG_USAGE,
+                batch_item,
+                DashPolicy::Reject,
+            );
             while let Some(arg) = scanner.next()? {
                 match arg {
-                    ScannedArg::BoolFlag("--human") => human = true,
+                    ScannedArg::BoolFlag("--human") => {
+                        human.request(scanner.next_if_choice(HUMAN_PROFILES));
+                    }
+                    ScannedArg::ValueFlag {
+                        name: "--seed",
+                        value,
+                    } => human.set_seed(value, DRAG_USAGE)?,
                     ScannedArg::Data(value) => positionals.push(value),
                     ScannedArg::BoolFlag(name) | ScannedArg::ValueFlag { name, .. } => {
                         unreachable!("drag flag {name} has no handler")
@@ -1104,18 +1195,16 @@ fn parse_command_inner(
                 .first()
                 .ok_or_else(|| ParseError::MissingArguments {
                     context: "drag".to_string(),
-                    usage: USAGE,
+                    usage: DRAG_USAGE,
                 })?;
             let tgt = positionals
                 .get(1)
                 .ok_or_else(|| ParseError::MissingArguments {
                     context: "drag".to_string(),
-                    usage: USAGE,
+                    usage: DRAG_USAGE,
                 })?;
             let mut cmd = json!({ "id": id, "action": "drag", "source": src, "target": tgt });
-            if human {
-                cmd["inputMode"] = json!("human");
-            }
+            human.apply(&mut cmd);
             Ok(cmd)
         }
         "upload" => {
@@ -1189,14 +1278,21 @@ fn parse_command_inner(
             })?;
             match *sub {
                 "type" => {
-                    let text: String = rest[1..].join(" ");
+                    let (args, human) = extract_human_args(&rest[1..], KEYBOARD_TYPE_USAGE)?;
+                    let args = match args.as_slice() {
+                        ["--", text @ ..] if !text.is_empty() => text,
+                        all => all,
+                    };
+                    let text: String = args.join(" ");
                     if text.is_empty() {
                         return Err(ParseError::MissingArguments {
                             context: "keyboard type".to_string(),
-                            usage: "keyboard type <text>",
+                            usage: KEYBOARD_TYPE_USAGE,
                         });
                     }
-                    Ok(json!({ "id": id, "action": "keyboard", "subaction": "type", "text": text }))
+                    let mut cmd = json!({ "id": id, "action": "keyboard", "subaction": "type", "text": text });
+                    human.apply(&mut cmd);
+                    Ok(cmd)
                 }
                 "inserttext" | "insertText" => {
                     let text: String = rest[1..].join(" ");
@@ -2405,6 +2501,7 @@ fn parse_command_inner(
                     Ok(cmd)
                 }
                 Some("list") => Ok(json!({ "id": id, "action": "tab_list" })),
+                Some("claim") => parse_tab_claim(&rest[1..], &id, batch_item),
                 Some("close") => {
                     let mut cmd = json!({ "id": id, "action": "tab_close" });
                     if let Some(tab_ref) = rest.get(1) {
@@ -4276,11 +4373,159 @@ fn parse_is(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     }
 }
 
+const TYPE_USAGE: &str =
+    "type <selector> <text> [--clear] [--delay <ms>] [--keys] [--human [natural|careful]] [--seed <n>]";
+const HOVER_USAGE: &str = "hover <selector> [--human [natural|careful]] [--seed <n>]";
+const DRAG_USAGE: &str = "drag <source> <target> [--human [natural|careful]] [--seed <n>]";
+const KEYBOARD_TYPE_USAGE: &str = "keyboard type <text> [--human [natural|careful]] [--seed <n>]";
+const MOUSE_MOVE_USAGE: &str =
+    "mouse move <x> <y> [--duration <ms>] [--steps <n>] [--human [natural|careful]] [--seed <n>]";
+
+/// Profiles `--human` accepts as its optional value.
+const HUMAN_PROFILES: &[&str] = &["natural", "careful"];
+
+/// `--human [natural|careful]` and `--seed <n>` from a command's arguments.
+#[derive(Debug, Clone, Default)]
+struct HumanArgs {
+    requested: bool,
+    profile: Option<String>,
+    seed: Option<u64>,
+}
+
+impl HumanArgs {
+    fn request(&mut self, profile: Option<&str>) {
+        self.requested = true;
+        if let Some(profile) = profile {
+            self.profile = Some(profile.to_string());
+        }
+    }
+
+    fn set_seed(&mut self, raw: &str, usage: &'static str) -> Result<(), ParseError> {
+        self.seed = Some(raw.parse::<u64>().map_err(|_| ParseError::InvalidValue {
+            message: format!("--seed expects a non-negative integer, got '{}'", raw),
+            usage,
+        })?);
+        Ok(())
+    }
+
+    fn apply(&self, cmd: &mut Value) {
+        if self.requested {
+            cmd["inputMode"] = json!("human");
+        }
+        if let Some(profile) = &self.profile {
+            cmd["humanProfile"] = json!(profile);
+        }
+        if let Some(seed) = self.seed {
+            cmd["seed"] = json!(seed);
+        }
+    }
+}
+
+/// Remove the human-input flags and return the remaining arguments in order.
+/// `--human` optionally takes the next argument when it names a profile.
+/// Arguments from `--` on are data and are returned unchanged, marker included.
+fn extract_human_args<'a>(
+    rest: &[&'a str],
+    usage: &'static str,
+) -> Result<(Vec<&'a str>, HumanArgs), ParseError> {
+    let mut human = HumanArgs::default();
+    let mut remaining = Vec::with_capacity(rest.len());
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            "--" => {
+                remaining.extend_from_slice(&rest[i..]);
+                break;
+            }
+            "--human" => {
+                let profile = rest
+                    .get(i + 1)
+                    .copied()
+                    .filter(|next| HUMAN_PROFILES.contains(next));
+                human.request(profile);
+                if profile.is_some() {
+                    i += 1;
+                }
+            }
+            "--seed" => {
+                let raw = rest
+                    .get(i + 1)
+                    .ok_or_else(|| ParseError::MissingArguments {
+                        context: "--seed".to_string(),
+                        usage,
+                    })?;
+                human.set_seed(raw, usage)?;
+                i += 1;
+            }
+            other => remaining.push(other),
+        }
+        i += 1;
+    }
+    Ok((remaining, human))
+}
+
+fn parse_tab_claim(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, ParseError> {
+    const USAGE: &str = "tab claim --url <url> [--title <title>]";
+    const FLAGS: &[FlagSpec] = &[
+        FlagSpec {
+            name: "--url",
+            aliases: &[],
+            takes_value: true,
+        },
+        FlagSpec {
+            name: "--title",
+            aliases: &[],
+            takes_value: true,
+        },
+    ];
+    let mut url: Option<&str> = None;
+    let mut title: Option<&str> = None;
+    let mut scanner = ArgScanner::new(
+        rest,
+        FLAGS,
+        "tab claim",
+        USAGE,
+        batch_item,
+        DashPolicy::Reject,
+    );
+    while let Some(arg) = scanner.next()? {
+        match arg {
+            ScannedArg::ValueFlag {
+                name: "--url",
+                value,
+            } => url = Some(value),
+            ScannedArg::ValueFlag {
+                name: "--title",
+                value,
+            } => title = Some(value),
+            ScannedArg::Data(other) => {
+                return Err(ParseError::InvalidValue {
+                    message: format!("unexpected argument '{}'", other),
+                    usage: USAGE,
+                });
+            }
+            ScannedArg::BoolFlag(name) | ScannedArg::ValueFlag { name, .. } => {
+                unreachable!("tab claim flag {name} has no handler")
+            }
+        }
+    }
+    let url = url.ok_or_else(|| ParseError::MissingArguments {
+        context: "tab claim".to_string(),
+        usage: USAGE,
+    })?;
+    let mut cmd = json!({ "id": id, "action": "tab_claim", "url": url });
+    if let Some(title) = title {
+        cmd["title"] = json!(title);
+    }
+    Ok(cmd)
+}
+
 fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     const VALID: &[&str] = &[
         "role",
         "text",
         "label",
+        "near",
         "placeholder",
         "alt",
         "title",
@@ -4296,12 +4541,13 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     })?;
 
     match *locator {
-        "role" | "text" | "label" | "placeholder" | "alt" | "title" | "testid" | "first"
-        | "last" => {
+        "role" | "text" | "label" | "near" | "placeholder" | "alt" | "title" | "testid"
+        | "first" | "last" => {
             let usage = match *locator {
                 "role" => "find role <role> [action] [--name <name>] [--exact]",
                 "text" => "find text <text> [action] [value] [--exact]",
                 "label" => "find label <label> [action] [text] [--exact]",
+                "near" => "find near <text> [action] [value] [--exact]",
                 "placeholder" => "find placeholder <text> [action] [text] [--exact]",
                 "alt" => "find alt <text> [action] [value] [--exact]",
                 "title" => "find title <text> [action] [value] [--exact]",
@@ -4327,7 +4573,7 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
             let accepts_name = *locator == "role";
             let accepts_exact = matches!(
                 *locator,
-                "role" | "text" | "label" | "placeholder" | "alt" | "title"
+                "role" | "text" | "label" | "near" | "placeholder" | "alt" | "title"
             );
 
             let mut i = 2;
@@ -4371,6 +4617,10 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
             // there) and `--name` takes the next token literally.
             while i < rest.len() {
                 match rest[i] {
+                    "--" if i + 1 < rest.len() => {
+                        fill_parts.extend_from_slice(&rest[i + 1..]);
+                        break;
+                    }
                     "--exact" => {
                         exact = true;
                         i += 1;
@@ -4415,6 +4665,13 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 }
                 "label" => {
                     let mut cmd = json!({ "id": id, "action": "getbylabel", "label": value, "subaction": subaction, "exact": exact });
+                    if let Some(v) = fill_value {
+                        cmd["value"] = json!(v);
+                    }
+                    Ok(cmd)
+                }
+                "near" => {
+                    let mut cmd = json!({ "id": id, "action": "getbynear", "text": value, "subaction": subaction, "exact": exact });
                     if let Some(v) = fill_value {
                         cmd["value"] = json!(v);
                     }
@@ -4482,7 +4739,12 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
             })?;
             let sub = rest.get(3).unwrap_or(&"click");
             let fv = if rest.len() > 4 {
-                Some(rest[4..].join(" "))
+                let start = if rest[4] == "--" && rest.len() > 5 {
+                    5
+                } else {
+                    4
+                };
+                Some(rest[start..].join(" "))
             } else {
                 None
             };
@@ -4507,8 +4769,8 @@ fn parse_click(
     batch_item: bool,
 ) -> Result<Value, ParseError> {
     let usage = match action {
-        "click" => "click <selector> [--button <left|right|middle|back|forward>] [--modifiers <alt,control,meta,shift>] [--new-tab] [--human]",
-        _ => "dblclick <selector> [--button <left|right|middle|back|forward>] [--modifiers <alt,control,meta,shift>] [--human]",
+        "click" => "click <selector> [--button <left|right|middle|back|forward>] [--modifiers <alt,control,meta,shift>] [--new-tab] [--human [natural|careful]] [--seed <n>]",
+        _ => "dblclick <selector> [--button <left|right|middle|back|forward>] [--modifiers <alt,control,meta,shift>] [--human [natural|careful]] [--seed <n>]",
     };
 
     const CLICK_FLAGS: &[FlagSpec] = &[
@@ -4516,6 +4778,11 @@ fn parse_click(
             name: "--human",
             aliases: &[],
             takes_value: false,
+        },
+        FlagSpec {
+            name: "--seed",
+            aliases: &[],
+            takes_value: true,
         },
         FlagSpec {
             name: "--new-tab",
@@ -4540,6 +4807,11 @@ fn parse_click(
             takes_value: false,
         },
         FlagSpec {
+            name: "--seed",
+            aliases: &[],
+            takes_value: true,
+        },
+        FlagSpec {
             name: "--button",
             aliases: &[],
             takes_value: true,
@@ -4558,12 +4830,17 @@ fn parse_click(
     };
     let mut cmd = json!({ "id": id, "action": action });
     let mut selector: Option<&str> = None;
+    let mut human = HumanArgs::default();
     let mut scanner = ArgScanner::new(rest, flags, action, usage, batch_item, DashPolicy::Reject);
     while let Some(arg) = scanner.next()? {
         match arg {
             ScannedArg::BoolFlag("--human") => {
-                cmd["inputMode"] = json!("human");
+                human.request(scanner.next_if_choice(HUMAN_PROFILES));
             }
+            ScannedArg::ValueFlag {
+                name: "--seed",
+                value,
+            } => human.set_seed(value, usage)?,
             ScannedArg::BoolFlag("--new-tab") => {
                 cmd["newTab"] = json!(true);
             }
@@ -4597,6 +4874,7 @@ fn parse_click(
         usage,
     })?;
     cmd["selector"] = json!(selector);
+    human.apply(&mut cmd);
 
     crate::native::pointer::ClickPlan::from_command(&cmd, 1)
         .map_err(|message| ParseError::InvalidValue { message, usage })?;
@@ -4620,28 +4898,40 @@ fn parse_mouse(rest: &[&str], id: &str) -> Result<Value, ParseError> {
             let x = parse_finite_f64(x_str, "mouse move x", "mouse move <x> <y>")?;
             let y = parse_finite_f64(y_str, "mouse move y", "mouse move <x> <y>")?;
             let mut cmd = json!({ "id": id, "action": "mousemove", "x": x, "y": y });
-            let mut i = 3;
+            let (rest, human) = extract_human_args(&rest[3..], MOUSE_MOVE_USAGE)?;
+            human.apply(&mut cmd);
+            let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
-                    "--duration" | "--steps" | "--seed" => {
+                    "--duration" | "--steps" => {
                         let flag = rest[i];
-                        let raw = rest.get(i + 1).ok_or_else(|| ParseError::MissingArguments {
-                            context: format!("mouse move {}", flag),
-                            usage: "mouse move <x> <y> [--duration <ms>] [--steps <n>] [--seed <n>]",
-                        })?;
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| ParseError::MissingArguments {
+                                context: format!("mouse move {}", flag),
+                                usage: MOUSE_MOVE_USAGE,
+                            })?;
                         let value = raw.parse::<u64>().map_err(|_| ParseError::InvalidValue {
-                            message: format!("{} expects a non-negative integer, got '{}'", flag, raw),
-                            usage: "mouse move <x> <y> [--duration <ms>] [--steps <n>] [--seed <n>]",
+                            message: format!(
+                                "{} expects a non-negative integer, got '{}'",
+                                flag, raw
+                            ),
+                            usage: MOUSE_MOVE_USAGE,
                         })?;
-                        let key = match flag { "--duration" => "duration", "--steps" => "steps", _ => "seed" };
+                        let key = if flag == "--duration" {
+                            "duration"
+                        } else {
+                            "steps"
+                        };
                         cmd[key] = json!(value);
                         i += 2;
                     }
-                    "--human" => { cmd["inputMode"] = json!("human"); i += 1; }
-                    other => return Err(ParseError::InvalidValue {
-                        message: format!("unexpected argument '{}'", other),
-                        usage: "mouse move <x> <y> [--duration <ms>] [--steps <n>] [--seed <n>] [--human]",
-                    }),
+                    other => {
+                        return Err(ParseError::InvalidValue {
+                            message: format!("unexpected argument '{}'", other),
+                            usage: MOUSE_MOVE_USAGE,
+                        })
+                    }
                 }
             }
             Ok(cmd)
@@ -5179,6 +5469,157 @@ pub fn shell_words_split(s: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod human_and_claim_parse_tests {
+    use super::*;
+
+    fn args(input: &str) -> Vec<String> {
+        input.split_whitespace().map(String::from).collect()
+    }
+
+    fn parsed(input: &str) -> Value {
+        parse_command(&args(input), &crate::flags::parse_flags(&args(""))).unwrap()
+    }
+
+    #[test]
+    fn human_flag_defaults_to_natural_and_accepts_a_profile() {
+        let cmd = parsed("click @e1 --human");
+        assert_eq!(cmd["inputMode"], "human");
+        assert!(cmd.get("humanProfile").is_none());
+        let cmd = parsed("click @e1 --human careful --seed 42");
+        assert_eq!(cmd["selector"], "@e1");
+        assert_eq!(cmd["humanProfile"], "careful");
+        assert_eq!(cmd["seed"], 42);
+    }
+
+    #[test]
+    fn human_flag_is_accepted_on_every_pointer_and_typing_command() {
+        for (input, action) in [
+            ("drag @a @b --human natural --seed 1", "drag"),
+            ("hover @a --human careful --seed 2", "hover"),
+            ("mouse move 10 20 --human natural --seed 3", "mousemove"),
+            ("type @a hello --human careful --seed 4", "type"),
+        ] {
+            let cmd = parsed(input);
+            assert_eq!(cmd["action"], action);
+            assert_eq!(cmd["inputMode"], "human", "{input}");
+            assert!(cmd.get("seed").is_some(), "{input}");
+        }
+        let cmd = parsed("keyboard type hello world --human careful --seed 5");
+        assert_eq!(cmd["subaction"], "type");
+        assert_eq!(cmd["text"], "hello world");
+        assert_eq!(cmd["humanProfile"], "careful");
+    }
+
+    #[test]
+    fn human_does_not_swallow_following_text_unless_it_is_a_profile() {
+        let cmd = parsed("type @a --human hello world");
+        assert_eq!(cmd["text"], "hello world");
+    }
+
+    #[test]
+    fn invalid_seed_is_an_error() {
+        let result = parse_command(
+            &args("click @e1 --human --seed nope"),
+            &crate::flags::parse_flags(&args("")),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn type_keys_flag_is_parsed_and_not_typed() {
+        let cmd = parsed("type @a abc --keys --clear");
+        assert_eq!(cmd["keys"], true);
+        assert_eq!(cmd["clear"], true);
+        assert_eq!(cmd["text"], "abc");
+    }
+
+    #[test]
+    fn delay_and_human_are_mutually_exclusive() {
+        let result = parse_command(
+            &args("type @a abc --delay 50 --human"),
+            &crate::flags::parse_flags(&args("")),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn tab_claim_parses_url_and_title() {
+        let cmd = parsed("tab claim --url example.com/orders --title Orders");
+        assert_eq!(cmd["action"], "tab_claim");
+        assert_eq!(cmd["url"], "example.com/orders");
+        assert_eq!(cmd["title"], "Orders");
+    }
+
+    #[test]
+    fn tab_claim_requires_url() {
+        let flags = crate::flags::parse_flags(&args(""));
+        assert!(parse_command(&args("tab claim"), &flags).is_err());
+        assert!(parse_command(&args("tab claim --title x"), &flags).is_err());
+        assert!(parse_command(&args("tab claim --url"), &flags).is_err());
+    }
+
+    #[test]
+    fn fork_flags_pass_the_unknown_flag_check() {
+        let cmd = parsed("dblclick --human careful --seed 3 @e1");
+        assert_eq!(cmd["selector"], "@e1");
+        assert_eq!(cmd["humanProfile"], "careful");
+        assert_eq!(cmd["seed"], 3);
+        let cmd = parsed("click --seed 9 --human --button right @e2");
+        assert_eq!(cmd["selector"], "@e2");
+        assert_eq!(cmd["inputMode"], "human");
+        assert_eq!(cmd["button"], "right");
+        let cmd = parsed("hover --human @e3");
+        assert_eq!(cmd["selector"], "@e3");
+        assert!(cmd.get("humanProfile").is_none());
+        let cmd = parsed("type @a --keys --human natural -- --seed");
+        assert_eq!(cmd["keys"], true);
+        assert_eq!(cmd["text"], "--seed");
+        let flags = crate::flags::parse_flags(&args(""));
+        for unknown in [
+            "hover @a --humane",
+            "drag @a @b --seed",
+            "tab claim --url x --tab y",
+        ] {
+            assert!(parse_command(&args(unknown), &flags).is_err(), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_profile_name_after_the_marker_is_data() {
+        let cmd = parsed("click --human -- careful");
+        assert_eq!(cmd["selector"], "careful");
+        assert!(cmd.get("humanProfile").is_none());
+        let cmd = parsed("keyboard type --human -- careful");
+        assert_eq!(cmd["text"], "careful");
+        assert!(cmd.get("humanProfile").is_none());
+        let cmd = parsed("keyboard type -- --human");
+        assert_eq!(cmd["text"], "--human");
+        assert!(cmd.get("inputMode").is_none());
+    }
+
+    #[test]
+    fn batch_items_keep_global_flags_out_of_fork_commands() {
+        let flags = crate::flags::parse_flags(&args(""));
+        for item in [
+            "tab claim --url x --session other",
+            "hover @a --session other",
+            "drag @a @b --session other",
+        ] {
+            assert!(parse_batch_command(&args(item), &flags).is_err(), "{item}");
+        }
+    }
+
+    #[test]
+    fn find_near_parses_action_and_value() {
+        let cmd = parsed("find near 邮箱 fill a@b.c");
+        assert_eq!(cmd["action"], "getbynear");
+        assert_eq!(cmd["text"], "邮箱");
+        assert_eq!(cmd["subaction"], "fill");
+        assert_eq!(cmd["value"], "a@b.c");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5271,6 +5712,7 @@ mod tests {
             device: None,
             auto_connect: false,
             pin_tab: false,
+            adopt_tab: false,
             session_name: None,
             restore: None,
             restore_save: None,
@@ -6488,6 +6930,24 @@ mod tests {
         assert_eq!(cmd["action"], "type");
         assert_eq!(cmd["selector"], "#input");
         assert_eq!(cmd["text"], "some text");
+    }
+
+    #[test]
+    fn find_keeps_literal_flag_text_after_the_separator() {
+        for locator in ["label", "near", "placeholder"] {
+            let cmd = parse_command(
+                &args(&format!(
+                    "find {locator} Title fill --exact -- --name --exact --observe"
+                )),
+                &default_flags(),
+            )
+            .unwrap();
+            assert_eq!(cmd["exact"], true);
+            assert_eq!(cmd["value"], "--name --exact --observe");
+        }
+        let cmd = parse_command(&args("find near Title --exact"), &default_flags()).unwrap();
+        assert_eq!(cmd["exact"], true);
+        assert_eq!(cmd["subaction"], "click");
     }
 
     #[test]

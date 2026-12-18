@@ -775,8 +775,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10264,
-      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
+      "size": 10425,
+      "sha256": "5e6585d1d7165092d4348c6e300345b02e5c8a78c79fdfc970d11561810dbad1"
     }
   }
 }

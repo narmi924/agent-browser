@@ -1618,6 +1618,18 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
     if action == "mousemove" {
         op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
     }
+    if cmd.get("inputMode").and_then(Value::as_str) == Some("human") {
+        if let Some(text) = cmd.get("text").and_then(Value::as_str) {
+            let profile = crate::native::human::profile_named(
+                cmd.get("humanProfile").and_then(Value::as_str),
+            )
+            .unwrap_or(&crate::native::human::NATURAL);
+            op_ms = op_ms.max(crate::native::human::typing_budget_ms(
+                text.chars().count(),
+                profile,
+            ));
+        }
+    }
     let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
     if cold_starts_browser(action) {
         budget = budget.max(cold_start_budget(cmd, session, op_ms));
@@ -1917,6 +1929,21 @@ mod tests {
         assert!(!is_read_only(&json!({"action": "evaluate"})));
         assert!(!is_read_only(&json!({"action": "some_future_action"})));
         assert!(!is_read_only(&json!({})));
+    }
+
+    #[test]
+    fn long_human_typing_gets_a_time_budget_for_its_text() {
+        let text = "a".repeat(2_000);
+        let human = read_timeout_for(
+            &json!({"action":"type", "text": text, "inputMode": "human", "humanProfile": "careful"}),
+            "timeout-budget",
+        );
+        assert!(human > Duration::from_secs(600), "budget was {human:?}");
+        let plain = read_timeout_for(&json!({"action":"type", "text": text}), "timeout-budget");
+        assert_eq!(
+            plain,
+            read_timeout_for(&json!({"action":"type", "text": "a"}), "timeout-budget")
+        );
     }
 
     #[test]
